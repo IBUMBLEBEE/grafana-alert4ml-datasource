@@ -106,7 +106,7 @@ fn expected_anchor(current_start: f64, retrain_every_secs: i64) -> i64 {
 
 fn training_hash(options: &KmeansOptions, interval_ms: i64) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"rsod-kmeans:features-v2:fit-v2");
+    hash.update(b"rsod-kmeans:features-v2:fit-v2:columnar");
     hash.update(&[options.v2.as_ref().map_or(0, |v| v.profile as u8 + 1)]);
     for number in [
         interval_ms as u64,
@@ -121,8 +121,21 @@ fn training_hash(options: &KmeansOptions, interval_ms: i64) -> blake3::Hasher {
     hash
 }
 
+// Canonical little-endian bits retain NaNs and signed zeros. Hash contiguous
+// columns in one pass without allocating a serialization buffer.
+fn hash_column(hash: &mut blake3::Hasher, column: &[f64]) {
+    hash.update(&(column.len() as u64).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    hash.update(bytemuck::cast_slice(column));
+    #[cfg(target_endian = "big")]
+    for x in column {
+        hash.update(&x.to_le_bytes());
+    }
+}
+
 fn window_hash(
     base: &blake3::Hasher,
+    profile: crate::Profile,
     end: i64,
     points: &[&FeaturePoint],
     times: &[f64],
@@ -134,15 +147,14 @@ fn window_hash(
     // preceding the first usable feature. Never hash an unrelated future row.
     let first = points[0].source_index - FEATURE_CONTEXT_POINTS;
     let last = points[points.len() - 1].source_index;
-    for i in first..=last {
-        hash.update(&times[i].to_bits().to_le_bytes());
-        hash.update(&values[i].to_bits().to_le_bytes());
-    }
-    // Include derived inputs such as same-time-yesterday values that may
-    // reach beyond the local eight-sample context.
-    for p in points {
-        for v in p.values {
-            hash.update(&v.to_le_bytes());
+    hash_column(&mut hash, &times[first..=last]);
+    hash_column(&mut hash, &values[first..=last]);
+    // Local features are deterministic functions of the two columns above.
+    // Only seasonal differences reach outside this time span.
+    if profile == crate::Profile::Seasonal {
+        for point in points {
+            hash.update(&point.timestamp.to_le_bytes());
+            hash.update(&point.values[5].to_le_bytes());
         }
     }
     *hash.finalize().as_bytes()
@@ -250,10 +262,8 @@ fn fit_windows(
     let mut all = base.clone();
     all.update(&options.retrain_every_secs.to_le_bytes());
     all.update(&(options.max_models as u64).to_le_bytes());
-    for (&ts, &value) in history_timestamps.iter().zip(history_values) {
-        all.update(&ts.to_le_bytes());
-        all.update(&value.to_le_bytes());
-    }
+    hash_column(&mut all, history_timestamps);
+    hash_column(&mut all, history_values);
     let input = *all.finalize().as_bytes();
     if let Some((ids, models)) = archive.exact(anchor, input) {
         return Ok(Fit {
@@ -309,6 +319,7 @@ fn fit_windows(
         }
         let id = window_hash(
             &base,
+            options.profile(),
             window_end,
             &points,
             history_timestamps,
