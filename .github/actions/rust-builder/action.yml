@@ -39,7 +39,7 @@ runs:
       run: |
         echo "Building rsod-backend for target: ${{ inputs.target }}"
         cd rsod/
-        cargo zigbuild --release --target ${{ inputs.target }} -p rsod-backend
+        cargo zigbuild --locked --release --target ${{ inputs.target }} -p rsod-backend
 
     # Grafana resolves the plugin.json `executable` plus a GOOS/GOARCH-style
     # suffix, so the binary must be named gpx_alert4ml_linux_<arch> in dist/.
