@@ -201,6 +201,7 @@ type LookupHit = (
     DateTime<Utc>,
     DateTime<Utc>,
     Arc<GrafanaQueryDataResponse>,
+    Instant,
 );
 
 pub(crate) fn resident_bytes() -> usize {
@@ -386,7 +387,13 @@ fn hydrate_loaded_entry(
     if !global().lock().ok()?.put(key, entry) {
         return None;
     }
-    Some((slide_plan(from, to, req_from, req_to), from, to, response))
+    Some((
+        slide_plan(from, to, req_from, req_to),
+        from,
+        to,
+        response,
+        stored_at,
+    ))
 }
 
 /// Series fingerprint: datasource scope + interval + queries with time params
@@ -686,7 +693,13 @@ async fn load_history(
                 .filter(|entry| entry.scope == scope)
                 .map(|entry| {
                     let plan = slide_plan(entry.from, entry.to, req_from, req_to);
-                    (plan, entry.from, entry.to, entry.response.clone())
+                    (
+                        plan,
+                        entry.from,
+                        entry.to,
+                        entry.response.clone(),
+                        entry.stored_at,
+                    )
                 }),
             Err(e) => {
                 debug!(error = %e, "upstream history cache lock poisoned; bypassing");
@@ -705,7 +718,7 @@ async fn load_history(
         Some(SlidePlan::Miss) | None => "miss",
         Some(_) => "partial",
     });
-    if let Some((plan, cached_from, cached_to, cached_rsp)) = plan_and_cached {
+    if let Some((plan, cached_from, cached_to, cached_rsp, stored_at)) = plan_and_cached {
         match plan {
             SlidePlan::Cover => {
                 info!(
@@ -733,7 +746,15 @@ async fn load_history(
                 let gap_body = body_for_time_range(body, cached_to, req_to)?;
                 let gap_rsp = fetch_for_mode(client, &gap_body, chunked).await?;
                 let merged = merge_responses(&reused, &gap_rsp)?;
-                store(&client.storage, key, req_from, req_to, &merged, chunked)?;
+                store(
+                    &client.storage,
+                    key,
+                    req_from,
+                    req_to,
+                    &merged,
+                    chunked,
+                    stored_at,
+                )?;
                 return Ok(merged);
             }
             SlidePlan::ExtendLeft => {
@@ -748,7 +769,15 @@ async fn load_history(
                 let gap_body = body_for_time_range(body, req_from, cached_from)?;
                 let gap_rsp = fetch_for_mode(client, &gap_body, chunked).await?;
                 let merged = merge_responses(&gap_rsp, &reused)?;
-                store(&client.storage, key, req_from, req_to, &merged, chunked)?;
+                store(
+                    &client.storage,
+                    key,
+                    req_from,
+                    req_to,
+                    &merged,
+                    chunked,
+                    stored_at,
+                )?;
                 return Ok(merged);
             }
             SlidePlan::ExtendBoth => {
@@ -770,7 +799,15 @@ async fn load_history(
                 )?;
                 let merged_left = merge_responses(&left_rsp, &reused)?;
                 let merged = merge_responses(&merged_left, &right_rsp)?;
-                store(&client.storage, key, req_from, req_to, &merged, chunked)?;
+                store(
+                    &client.storage,
+                    key,
+                    req_from,
+                    req_to,
+                    &merged,
+                    chunked,
+                    stored_at,
+                )?;
                 return Ok(merged);
             }
             SlidePlan::Miss => {
@@ -782,7 +819,15 @@ async fn load_history(
     }
 
     let rsp = fetch_for_mode(client, body, chunked).await?;
-    store(&client.storage, key, req_from, req_to, &rsp, chunked)?;
+    store(
+        &client.storage,
+        key,
+        req_from,
+        req_to,
+        &rsp,
+        chunked,
+        Instant::now(),
+    )?;
     Ok(rsp)
 }
 
@@ -793,6 +838,7 @@ fn store(
     to: DateTime<Utc>,
     rsp: &GrafanaQueryDataResponse,
     chunked: bool,
+    stored_at: Instant,
 ) -> rsod_core::Result<()> {
     if chunked {
         check_points(rsp, 0)?;
@@ -809,17 +855,20 @@ fn store(
         scope: storage.namespace().to_owned(),
         from,
         to,
-        stored_at: Instant::now(),
+        stored_at,
         bytes,
         response: response.clone(),
     };
     let Ok(mut cache) = global().lock() else {
         return Ok(());
     };
-    if !cache.put(key, entry) || !storage.is_durable() {
+    // Sliding a window cannot renew the oldest observations. Otherwise a
+    // frequently refreshed panel would never see upstream corrections.
+    let remaining = cache.ttl.saturating_sub(stored_at.elapsed());
+    if remaining.is_zero() || !cache.put(key, entry) || !storage.is_durable() {
         return Ok(());
     }
-    let expires_at_ms = wall_now_ms() + cache.ttl.as_millis() as i64;
+    let expires_at_ms = wall_now_ms() + remaining.as_millis() as i64;
     drop(cache);
     // Optional writes must not queue extra copies of frames under saturation.
     if let Ok(permit) = PERSIST_WORKERS.try_acquire() {
@@ -1004,7 +1053,7 @@ mod tests {
         assert!(response_bytes(&rsp) > MAX_ENTRY_BYTES);
         let db = Arc::new(Storage::new("test".into(), None));
         let key = 0x12a45;
-        store(&db, key, ts(0), ts(1), &rsp, false).unwrap();
+        store(&db, key, ts(0), ts(1), &rsp, false, Instant::now()).unwrap();
         assert!(!global().lock().unwrap().map.contains_key(&key));
         let loaded = (ts(0), ts(1), rsp, wall_now_ms() + 60000);
         assert!(hydrate_loaded_entry("test".into(), key, loaded, ts(0), ts(1)).is_none());
@@ -1217,11 +1266,22 @@ mod tests {
         // hydrate helper that production uses after a successful load.
         let hydrated = hydrate_loaded_entry("test".into(), key, loaded, from, to).expect("hydrate");
         assert_eq!(hydrated.0, SlidePlan::Cover);
+        // Repeated gap fills after a durable hit must keep the original
+        // expiration. Check using a synthetic clock instead of sleeping.
+        let original = hydrated.4;
+        let storage = Arc::new(storage);
+        for end in [11_000, 12_000] {
+            store(&storage, key, from, ts(end), &hydrated.3, true, original).unwrap();
+            let mut cache = global().lock().unwrap();
+            let entry = cache.get_entry(key, Instant::now()).unwrap();
+            assert_eq!(entry.stored_at, original);
+            assert_eq!(entry.to, ts(end));
+        }
         assert!(global()
             .lock()
             .unwrap()
-            .get_entry(key, Instant::now())
-            .is_some());
+            .get_entry(key, original + DEFAULT_TTL + Duration::from_millis(1))
+            .is_none());
     }
 
     #[test]
