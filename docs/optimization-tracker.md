@@ -52,7 +52,7 @@ Grafana 通过 `/api/plugins/ibumblebee-alert4ml-datasource/metrics` 获取插�
 
 - 建立可重复的数据回放。固定数据集、标签、时间范围、随机种子和训练窗口，逐算法比较 Precision、Recall、F1、每日误报数和检测延迟。单独统计预热和缺失数据。
 - Dynamic Baseline 优先复核日、周周期和季节变化。Perpetual 评估训练耗时与特征贡献。K-means 评估增量训练、预热和分数校准。依据回放结果决定参数调整。
-- [查询编辑器](../src/components/QueryEditorv2.tsx) 按通用查询、算法参数、输出模式拆分。验证旧面板加载、参数往返、切换算法和告警默认值。
+- [查询编辑器](../src/components/QueryEditorv2.tsx) 已拆分为数据源查询、算法参数、输出模式三个组件。初始化只写回一次，连续编辑共用 200 毫秒防抖，卸载取消待执行的请求。独立目录按锁文件安装依赖后，类型检查、lint、11 项 Jest 和生产构建通过。覆盖旧面板保留、显式迁移、算法切换后恢复参数和时间范围、告警默认值。组件测试模拟 Grafana 控件，仍需真实面板验证。
 
 ## 第一批修复验证记录
 

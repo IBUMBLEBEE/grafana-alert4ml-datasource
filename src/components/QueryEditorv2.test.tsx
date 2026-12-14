@@ -1,0 +1,127 @@
+import React, { useState } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { CoreApp } from '@grafana/data';
+import { Alert4MLQuery, DEFAULT_ALERT4ML_QUERY, DEFAULT_KMEANS_PARAMS, DEFAULT_DYNAMICS_PARAMS } from '../types';
+import { EditorProps, QueryEditorv2 } from './QueryEditorv2';
+import { normalizeQuery } from './queryDefaults';
+
+jest.mock('@grafana/runtime', () => ({
+  getDataSourceSrv: () => ({ getList: () => [] }),
+  getTemplateSrv: () => ({ replace: () => 'dashboard' }),
+}));
+jest.mock('@grafana/ui', () => ({
+  Stack: ({ children }: React.PropsWithChildren) => <div>{children}</div>,
+  InlineField: ({ label, children }: React.PropsWithChildren<{ label: string }>) => (
+    <label>
+      {label}
+      {children}
+    </label>
+  ),
+  Combobox: ({
+    options,
+    value,
+    onChange,
+  }: {
+    options: Array<{ value: string; label: string }>;
+    value: string;
+    onChange: (option: unknown) => void;
+  }) => (
+    <select value={value ?? ''} onChange={(e) => onChange(options.find((o) => String(o.value) === e.target.value))}>
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>
+          {o.label}
+        </option>
+      ))}
+    </select>
+  ),
+  Collapse: () => null,
+  Alert: ({ children }: React.PropsWithChildren) => <div>{children}</div>,
+  Button: 'button',
+  Input: 'input',
+}));
+
+function mount(saved: Alert4MLQuery) {
+  const onRunQuery = jest.fn();
+  const changed = jest.fn();
+  function Panel() {
+    const [query, setQuery] = useState(saved);
+    const props: EditorProps = {
+      datasource: {} as EditorProps['datasource'],
+      query,
+      app: CoreApp.Dashboard,
+      onRunQuery,
+      onChange: (next: Alert4MLQuery) => {
+        changed(next);
+        setQuery(next);
+      },
+    };
+    return <QueryEditorv2 {...props} />;
+  }
+  const view = render(<Panel />);
+  return { ...view, changed, onRunQuery, last: () => changed.mock.calls[changed.mock.calls.length - 1][0] };
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+});
+afterEach(() => {
+  jest.useRealTimers();
+});
+
+it('fills missing settings according to the saved detector', () => {
+  expect(normalizeQuery({ detectType: 'dynamics' } as Alert4MLQuery)).toMatchObject({
+    supportDetect: 'baseline',
+    hyperParams: DEFAULT_DYNAMICS_PARAMS,
+    detectIntervalMs: undefined,
+  });
+});
+
+it('keeps model parameters, custom history and interval through a round trip and debounces runs', () => {
+  const saved = {
+    ...DEFAULT_ALERT4ML_QUERY,
+    historyTimeRange: { durationMs: 1234567 },
+    hyperParams: { ...DEFAULT_KMEANS_PARAMS, seed: 987 },
+    detectIntervalMs: 300000,
+  };
+  const { changed, onRunQuery, last, unmount } = mount(saved);
+  expect(changed).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByLabelText('Support Detect'), { target: { value: 'baseline' } });
+  expect(last()).toMatchObject({
+    detectType: 'dynamics',
+    hyperParams: DEFAULT_DYNAMICS_PARAMS,
+    detectIntervalMs: undefined,
+  });
+  fireEvent.change(screen.getByLabelText('Support Detect'), { target: { value: 'machine_learning' } });
+  expect(last()).toMatchObject({ ...saved, uniqueKeys: { dashboardUid: 'dashboard', seriesRefId: saved.refId } });
+  jest.advanceTimersByTime(200);
+  expect(onRunQuery).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByLabelText('Detect Types'), { target: { value: 'forecast' } });
+  unmount();
+  jest.advanceTimersByTime(200);
+  expect(onRunQuery).toHaveBeenCalledTimes(1);
+});
+
+it('preserves saved Funnel targets and legacy output until an explicit change', () => {
+  const targets = [{ refId: 'A' }];
+  const { last } = mount({
+    ...DEFAULT_ALERT4ML_QUERY,
+    detectType: 'funnel',
+    targets,
+    outputMode: undefined,
+    showAnomalyPoints: true,
+    detectIntervalMs: 300000,
+    seriesLabel: 'cpu',
+  });
+  expect(last()).toMatchObject({ detectType: 'funnel', showAnomalyPoints: true, targets });
+  fireEvent.click(screen.getByText('Migrate to K-means'));
+  expect(last()).toMatchObject({
+    detectType: 'kmeans',
+    detectIntervalMs: 60000,
+    hyperParams: DEFAULT_KMEANS_PARAMS,
+    targets,
+    seriesLabel: 'cpu',
+    showAnomalyPoints: true,
+  });
+  fireEvent.change(screen.getByLabelText('Output'), { target: { value: 'alert_signal' } });
+  expect(last()).toMatchObject({ outputMode: 'alert_signal', showAnomalyPoints: false });
+});

@@ -1,0 +1,256 @@
+import React, { useState, useCallback, useRef, useMemo } from 'react';
+import { Alert, Button, InlineField, Stack, Combobox, Collapse, type ComboboxOption } from '@grafana/ui';
+import {
+  Alert4MLQuery,
+  SUPPORT_DETECT_OPTIONS,
+  Alert4MLDetectType,
+  DEFAULT_TIME_RANGE,
+  Alert4MLBaselineDetectType,
+  ForecastParams,
+  DEFAULT_FORECAST_PARAMS,
+  KmeansParams,
+  DEFAULT_KMEANS_PARAMS,
+  DynamicsParams,
+  DEFAULT_DYNAMICS_PARAMS,
+  HistoryDuration,
+  DETECT_INTERVAL_OPTIONS,
+  HISTORY_TIME_RANGE_OPTIONS,
+  LEGACY_FUNNEL_DETECT_TYPE,
+} from '../types';
+import { Dynamics } from './Dynamics';
+import { Forecast } from './Forecast';
+import { Kmeans } from './Kmeans';
+
+import type { UpdateQuery } from './QueryEditorv2';
+import { modelDefaults } from './queryDefaults';
+export function DetectionSettings({ query, update }: { query: Alert4MLQuery; update: UpdateQuery }) {
+  const [isHyperParamsOpen, setIsHyperParamsOpen] = useState<boolean>(false);
+  // Cache hyperParams (+ history) per detectType so switching models restores
+  // the user's last edits instead of resetting to defaults.
+  type CachedModelState = {
+    hyperParams: Alert4MLQuery['hyperParams'];
+    historyTimeRange: HistoryDuration;
+    detectIntervalMs?: number;
+  };
+  const modelParamsCacheRef = useRef<Record<string, CachedModelState>>({});
+  const lastDetectTypeBySupportRef = useRef<Record<string, string>>({});
+
+  const { supportDetect, detectType, hyperParams, historyTimeRange } = query;
+  const supportDetectComboboxOptions: Array<ComboboxOption<string>> = useMemo(() => {
+    return SUPPORT_DETECT_OPTIONS.map((opt) => ({
+      label: opt.label ?? (opt.value as string),
+      value: opt.value as string,
+      description: opt.description,
+    }));
+  }, []);
+
+  const rememberCurrentModelState = useCallback(() => {
+    if (!detectType) {
+      return;
+    }
+    modelParamsCacheRef.current[detectType] = {
+      hyperParams,
+      historyTimeRange,
+      detectIntervalMs: query.detectIntervalMs,
+    };
+    if (supportDetect) {
+      lastDetectTypeBySupportRef.current[supportDetect] = detectType;
+    }
+  }, [detectType, hyperParams, historyTimeRange, supportDetect, query.detectIntervalMs]);
+
+  const resolveModelState = (type: string) => modelParamsCacheRef.current[type] ?? modelDefaults(type);
+
+  const onSupportDetectChange = (opt: ComboboxOption<string>) => {
+    if (opt.value === supportDetect) {
+      return;
+    }
+    rememberCurrentModelState();
+
+    const types = SUPPORT_DETECT_OPTIONS.find((option) => option.value === opt.value)?.detectTypes || [];
+    const preferred = lastDetectTypeBySupportRef.current[opt.value];
+    const newDetectType =
+      (preferred && types.some((t) => t.value === preferred) ? preferred : undefined) ||
+      (types[0]?.value as string | undefined) ||
+      Alert4MLDetectType.Kmeans;
+    const restored = resolveModelState(newDetectType);
+
+    lastDetectTypeBySupportRef.current[opt.value] = newDetectType;
+    update({
+      supportDetect: opt.value,
+      detectType: newDetectType,
+      ...restored,
+    });
+  };
+
+  const detectTypeComboboxOptions: Array<ComboboxOption<string>> = useMemo(() => {
+    const types = SUPPORT_DETECT_OPTIONS.find((opt) => opt.value === supportDetect)?.detectTypes || [];
+    return types.map((t) => ({
+      label: t.label ?? (t.value as string),
+      value: t.value as string,
+      description: t.description,
+    }));
+  }, [supportDetect]);
+
+  const onDetectTypeChange = (opt: ComboboxOption<string>) => {
+    if (opt.value === detectType) {
+      return;
+    }
+    rememberCurrentModelState();
+    const restored = resolveModelState(opt.value);
+    lastDetectTypeBySupportRef.current[supportDetect] = opt.value;
+    update({
+      detectType: opt.value,
+      ...restored,
+    });
+  };
+
+  const onHyperParamsChange = (params: Alert4MLQuery['hyperParams']) => {
+    if (params) {
+      update({ hyperParams: params });
+    }
+  };
+
+  const onDetectIntervalChange = (opt: ComboboxOption<number>) => {
+    const ms = typeof opt.value === 'number' ? opt.value : 60_000;
+    update({
+      detectIntervalMs: detectType === Alert4MLDetectType.Kmeans ? Math.max(ms, 1) : ms > 0 ? ms : undefined,
+    });
+  };
+
+  const detectIntervalOptions: Array<ComboboxOption<number>> = useMemo(
+    () =>
+      DETECT_INTERVAL_OPTIONS.filter((o) => detectType !== Alert4MLDetectType.Kmeans || o.value !== 0).map((o) => ({
+        label: o.label ?? String(o.value),
+        value: o.value as number,
+        description: o.description,
+      })),
+    [detectType]
+  );
+
+  const historyDurationMs = historyTimeRange?.durationMs ?? DEFAULT_TIME_RANGE.durationMs;
+
+  const historyTimeRangeOptions: Array<ComboboxOption<number>> = useMemo(() => {
+    const presets = HISTORY_TIME_RANGE_OPTIONS.map((o) => ({
+      label: o.label ?? String(o.value),
+      value: o.value as number,
+      description: o.description,
+    }));
+    // Saved dashboards may carry a duration that isn't in the preset list —
+    // keep it selectable so the Combobox still shows the current value.
+    if (!presets.some((o) => o.value === historyDurationMs)) {
+      const hours = historyDurationMs / (60 * 60 * 1000);
+      const label =
+        hours >= 24
+          ? `Custom (${(hours / 24).toFixed(hours % 24 === 0 ? 0 : 1)}d)`
+          : hours >= 1
+          ? `Custom (${hours % 1 === 0 ? hours : hours.toFixed(1)}h)`
+          : `Custom (${Math.round(historyDurationMs / 60000)}m)`;
+      presets.unshift({ label, value: historyDurationMs, description: 'Previously saved duration' });
+    }
+    return presets;
+  }, [historyDurationMs]);
+
+  const onHistoryDurationChange = (opt: ComboboxOption<number>) => {
+    const durationMs = typeof opt.value === 'number' ? opt.value : 0;
+    if (durationMs <= 0) {
+      return;
+    }
+    const next: HistoryDuration = { durationMs };
+    update({ historyTimeRange: next });
+  };
+
+  return (
+    <>
+      {detectType === LEGACY_FUNNEL_DETECT_TYPE && (
+        <Alert title="Funnel has been removed" severity="warning" bottomSpacing={0}>
+          <Stack direction="column" gap={1}>
+            <span>
+              Migrate this saved query to K-means. Its targets, labels, and output settings are retained; obsolete
+              Funnel parameters are replaced and a new model starts at a fixed one-minute detection interval.
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => onDetectTypeChange({ label: 'K-means', value: Alert4MLDetectType.Kmeans })}
+            >
+              Migrate to K-means
+            </Button>
+          </Stack>
+        </Alert>
+      )}
+      <Stack gap={1} wrap="wrap">
+        <InlineField label="Support Detect" labelWidth={16}>
+          <Combobox
+            options={supportDetectComboboxOptions}
+            onChange={(opt) => onSupportDetectChange(opt)}
+            value={supportDetect || null}
+            width={24}
+          />
+        </InlineField>
+        <InlineField label="Detect Types" labelWidth={14} disabled={detectTypeComboboxOptions.length === 0}>
+          <Combobox
+            options={detectTypeComboboxOptions}
+            onChange={(opt) => onDetectTypeChange(opt)}
+            value={detectType || null}
+            width={24}
+          />
+        </InlineField>
+      </Stack>
+      <InlineField
+        label="History TimeRange"
+        labelWidth={20}
+        tooltip="How far back before the panel start to fetch training/history data. Relative lookback only — the window always ends at the panel's from time."
+      >
+        <Combobox
+          options={historyTimeRangeOptions}
+          onChange={onHistoryDurationChange}
+          value={historyDurationMs}
+          width={28}
+        />
+      </InlineField>
+      <Stack gap={1} wrap="wrap" alignItems="center">
+        <InlineField
+          label="Detect Interval"
+          labelWidth={16}
+          tooltip={
+            detectType === Alert4MLDetectType.Kmeans
+              ? 'K-means training and inference use this fixed step. Panel zoom only changes display aggregation.'
+              : "Fixed upstream scrape step for detection. Auto keeps Grafana's panel $__interval."
+          }
+        >
+          <Combobox
+            options={detectIntervalOptions}
+            onChange={onDetectIntervalChange}
+            value={query.detectIntervalMs ?? (detectType === Alert4MLDetectType.Kmeans ? 60_000 : 0)}
+            width={18}
+          />
+        </InlineField>
+      </Stack>{' '}
+      <Collapse
+        label="Hyperparameter Settings"
+        isOpen={isHyperParamsOpen}
+        onToggle={() => setIsHyperParamsOpen((prev) => !prev)}
+        collapsible
+      >
+        {detectType === Alert4MLBaselineDetectType.Dynamics && (
+          <Dynamics
+            params={(hyperParams as DynamicsParams) || DEFAULT_DYNAMICS_PARAMS}
+            onParamsChange={(params) => params && onHyperParamsChange(params)}
+          />
+        )}
+        {detectType === Alert4MLDetectType.Kmeans && (
+          <Kmeans
+            params={(hyperParams as KmeansParams) || DEFAULT_KMEANS_PARAMS}
+            onParamsChange={(params) => params && onHyperParamsChange(params)}
+          />
+        )}
+        {detectType === Alert4MLDetectType.Forecast && (
+          <Forecast
+            params={(hyperParams as ForecastParams) || DEFAULT_FORECAST_PARAMS}
+            onParamsChange={(params) => params && onHyperParamsChange(params)}
+          />
+        )}
+      </Collapse>
+    </>
+  );
+}
