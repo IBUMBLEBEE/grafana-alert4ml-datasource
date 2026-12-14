@@ -85,10 +85,17 @@ impl DetectionQueryPlan {
         if expected_raw_points > MAX_RAW_POINTS_PER_QUERY {
             return Err(RsodError::BudgetExceeded(format!("detection query requires {expected_raw_points} points per series; limit is {MAX_RAW_POINTS_PER_QUERY}. Shorten the range or increase detectIntervalMs")));
         }
-        let history_from =
-            eval_from - Duration::milliseconds(expected_history_points * detect_interval_ms);
-        let context_from =
-            history_from - Duration::milliseconds(detect_interval_ms * FEATURE_CONTEXT_POINTS);
+        let lookback = |points: i64| {
+            points
+                .checked_mul(detect_interval_ms)
+                .and_then(Duration::try_milliseconds)
+                .and_then(|span| eval_from.checked_sub_signed(span))
+                .ok_or(RsodError::Validation(
+                    "history lookback exceeds timestamp range",
+                ))
+        };
+        let history_from = lookback(expected_history_points)?;
+        let context_from = lookback(expected_history_points + FEATURE_CONTEXT_POINTS)?;
 
         Ok(Self {
             detect_interval_ms,
@@ -125,7 +132,7 @@ fn ceil_div(numerator: i64, denominator: i64) -> i64 {
     if numerator <= 0 {
         0
     } else {
-        (numerator + denominator - 1) / denominator
+        1 + (numerator - 1) / denominator
     }
 }
 
@@ -133,6 +140,21 @@ fn ceil_div(numerator: i64, denominator: i64) -> i64 {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn extreme_history_is_rejected_without_arithmetic_overflow() {
+        let start = DateTime::UNIX_EPOCH;
+        assert!(DetectionQueryPlan::new(
+            start,
+            start + Duration::hours(1),
+            0,
+            60_000,
+            60_000,
+            i64::MAX,
+            100
+        )
+        .is_err());
+    }
 
     #[test]
     fn display_interval_is_a_multiple_of_detection_interval() {

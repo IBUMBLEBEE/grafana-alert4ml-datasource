@@ -375,10 +375,10 @@ async fn process_history_current_dual_query(
 ) -> rsod_core::Result<(Vec<Frame>, Vec<Frame>)> {
     let engine = detector_by_name(&query_json.detect_type)
         .ok_or(RsodError::Validation("Unknown detect type"))?;
-    let htr = effective_history_time_range(
-        query_json.history_time_range,
-        engine.default_history_duration_ms(),
-    );
+    let required = engine.minimum_history_ms(&query_json.hyper_params)?;
+    let htr = HistoryTimeRange {
+        duration_ms: query_json.history_time_range.duration_ms.max(required),
+    };
 
     let (history_body, current_body, query_plan) = build_history_current_dual_query_bodies(
         query,

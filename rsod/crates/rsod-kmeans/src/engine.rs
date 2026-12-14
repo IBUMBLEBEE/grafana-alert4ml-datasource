@@ -401,6 +401,11 @@ impl Detector for KmeansEngine {
         KmeansOptions::default().history_duration_ms(DEFAULT_DETECT_INTERVAL_MS)
     }
 
+    fn minimum_history_ms(&self, params: &Value) -> rsod_core::Result<i64> {
+        let options = parse_kmeans_hyper_params(params)?;
+        Ok(options.history_duration_ms(DEFAULT_DETECT_INTERVAL_MS))
+    }
+
     fn default_detect_interval_ms(&self) -> i64 {
         DEFAULT_DETECT_INTERVAL_MS
     }
@@ -585,6 +590,23 @@ mod tests {
             &a,
             &super::model_slot("org-a", "cpu", 1).unwrap()
         ));
+    }
+
+    #[test]
+    fn required_history_includes_training_windows_and_grid_alignment() {
+        assert_eq!(
+            KmeansEngine.minimum_history_ms(&Value::Null).unwrap(),
+            60 * 3_600_000
+        );
+        let params =
+            serde_json::json!({"maxModels":24, "trainWindowSecs":7200,"retrainEverySecs":14400});
+        assert_eq!(
+            KmeansEngine.minimum_history_ms(&params).unwrap(),
+            98 * 3_600_000
+        );
+        assert!(KmeansEngine
+            .minimum_history_ms(&serde_json::json!({"maxModels":0}))
+            .is_err());
     }
 
     #[test]

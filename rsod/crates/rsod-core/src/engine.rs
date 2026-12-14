@@ -89,6 +89,12 @@ pub trait Detector: Send + Sync {
         0
     }
 
+    /// Minimum lookback for a dual-window query. Validate training settings
+    /// before the backend allocates any upstream request.
+    fn minimum_history_ms(&self, _params: &Value) -> crate::Result<i64> {
+        Ok(0)
+    }
+
     /// Fixed detector input interval used when the query omits one.
     /// Zero keeps the Grafana panel-derived interval for legacy detectors.
     fn default_detect_interval_ms(&self) -> i64 {
