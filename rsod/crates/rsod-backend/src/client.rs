@@ -117,9 +117,11 @@ impl GrafanaClient {
     // Share the transport only. Authorization always comes from the current request.
     fn http(&self) -> rsod_core::Result<&'static reqwest::Client> {
         static HTTP: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .build()
+            let builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
+            // Keep loopback test traffic local even on runners with HTTP_PROXY.
+            #[cfg(test)]
+            let builder = builder.no_proxy();
+            builder.build()
         });
         HTTP.as_ref()
             .classify(ErrorKind::Internal, "build HTTP client")
@@ -210,6 +212,78 @@ fn checked_response(response: reqwest::Response) -> rsod_core::Result<reqwest::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_queries_reuse_one_tcp_connection_with_distinct_auth() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Accept exactly one connection. A new transport per request
+            // cannot satisfy the second exchange.
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut stream = BufReader::new(socket);
+            for expected in ["first", "second", "first"] {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert_eq!(line, "POST /api/ds/query HTTP/1.1\r\n");
+                let mut length = None;
+                let mut tokens = vec![];
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                    if name.eq_ignore_ascii_case("authorization") {
+                        tokens.push(value.trim().to_owned());
+                    }
+                }
+                assert_eq!(tokens, [format!("Bearer {expected}")]);
+                stream.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+                let body = r#"{"results":{"A":{"frames":[]}}}"#;
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let body = ProxyQueryBody {
+                queries: vec![serde_json::json!({"refId":"A"})],
+                from: DateTime::UNIX_EPOCH,
+                to: DateTime::UNIX_EPOCH + chrono::Duration::minutes(1),
+                interval_ms: 60000,
+            };
+            for token in ["first", "second", "first"] {
+                let client = GrafanaClient::new(url.clone(), token.into());
+                let response = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    crate::history_cache::fetch_uncached(0, &client, &body),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(response.results["A"].frames.is_empty());
+            }
+        });
+        server.join().unwrap();
+    }
 
     #[test]
     fn target_failure_reaches_grafana_with_context_and_no_response_body() {
