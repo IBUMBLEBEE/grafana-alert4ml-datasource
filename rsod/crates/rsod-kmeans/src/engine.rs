@@ -1,9 +1,11 @@
+use hashlink::LinkedHashMap;
 use rsod_core::{
     DetectOutput, DetectRequest, DetectionDiagnostics, DetectionMethod, DetectionReadiness,
     DetectionResult, Detector, ErrorKind, ExternalResultExt, InputKind, QueryKind, RsodError,
 };
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::{KmeansOptions, FEATURE_CONTEXT_POINTS};
@@ -28,8 +30,28 @@ type ModelSlot = Arc<Mutex<Option<KmeansEnsemble>>>;
 
 #[derive(Default)]
 struct ProcessModelCache {
-    slots: HashMap<String, ModelSlot>,
-    order: VecDeque<String>,
+    slots: LinkedHashMap<String, ModelSlot>,
+}
+
+impl ProcessModelCache {
+    fn slot(&mut self, key: String, capacity: usize) -> Option<ModelSlot> {
+        if let Some(slot) = self.slots.to_back(&key) {
+            return Some(slot.clone());
+        }
+        if self.slots.len() >= capacity {
+            // Keep in-flight training slots pinned, including their recency.
+            // Never take a per-slot lock while holding the cache lock.
+            let oldest_idle = self
+                .slots
+                .iter()
+                .find(|(_, slot)| Arc::strong_count(slot) == 1)
+                .map(|(key, _)| key.clone())?;
+            self.slots.remove(&oldest_idle);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        self.slots.insert(key, slot.clone());
+        Some(slot)
+    }
 }
 
 fn model_cache() -> &'static Mutex<ProcessModelCache> {
@@ -43,39 +65,7 @@ fn model_slot(scope: &str, uuid: &str, anchor: i64) -> Option<ModelSlot> {
     }
     let key = format!("{}:{scope}:{uuid}:{anchor}", scope.len());
     let mut cache = model_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = cache.slots.get(&key).cloned() {
-        if let Some(position) = cache.order.iter().position(|entry| entry == &key) {
-            cache.order.remove(position);
-        }
-        cache.order.push_back(key);
-        return Some(slot);
-    }
-    while cache.slots.len() >= PROCESS_MODEL_CACHE_CAPACITY {
-        let mut removed = false;
-        let candidates = cache.order.len();
-        for _ in 0..candidates {
-            let Some(candidate) = cache.order.pop_front() else {
-                break;
-            };
-            let removable = cache
-                .slots
-                .get(&candidate)
-                .is_some_and(|slot| Arc::strong_count(slot) == 1);
-            if removable {
-                cache.slots.remove(&candidate);
-                removed = true;
-                break;
-            }
-            cache.order.push_back(candidate);
-        }
-        if !removed {
-            return None;
-        }
-    }
-    let slot = Arc::new(Mutex::new(None));
-    cache.slots.insert(key.clone(), slot.clone());
-    cache.order.push_back(key);
-    Some(slot)
+    cache.slot(key, PROCESS_MODEL_CACHE_CAPACITY)
 }
 
 #[cfg(test)]
@@ -486,6 +476,24 @@ mod tests {
             MAX_SNAPSHOT_BYTES / size_of::<KmeansModel>() + 1
         ];
         assert!(!cacheable(&ensemble));
+    }
+
+    #[test]
+    fn model_lru_refreshes_hits_and_never_evicts_busy_slots() {
+        let mut cache = ProcessModelCache::default();
+        let a = cache.slot("a".into(), 2).unwrap();
+        let b = cache.slot("b".into(), 2).unwrap();
+        assert!(cache.slot("c".into(), 2).is_none());
+        assert!(Arc::ptr_eq(&a, &cache.slot("a".into(), 2).unwrap()));
+        drop(a);
+        drop(b);
+        let c = cache.slot("c".into(), 2).unwrap();
+        assert!(!cache.slots.contains_key("b"));
+        drop(cache.slot("a".into(), 2).unwrap());
+        drop(cache.slot("d".into(), 2).unwrap());
+        assert!(!cache.slots.contains_key("a"));
+        assert!(Arc::ptr_eq(&c, &cache.slot("c".into(), 2).unwrap()));
+        assert_eq!(cache.slots.len(), 2);
     }
 
     #[test]

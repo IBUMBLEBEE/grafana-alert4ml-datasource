@@ -4299,6 +4299,7 @@ dependencies = [
 name = "rsod-kmeans"
 version = "0.1.0"
 dependencies = [
+ "hashlink",
  "inventory",
  "rand 0.8.6",
  "rsod-core",
