@@ -23,6 +23,18 @@ async function datasourceByName(request: APIRequestContext, name: string): Promi
   return (await response.json()) as GrafanaDataSource;
 }
 
+async function queryCounters(request: APIRequestContext, pluginId: string) {
+  const response = await request.get(`/api/plugins/${encodeURIComponent(pluginId)}/metrics`);
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const metrics = await response.text();
+  const count = (name: string) => {
+    const line = metrics.split('\n').find((sample) => sample.startsWith(`alert4ml_${name}_seconds_count `));
+    expect(line, name).toBeDefined();
+    return Number(line?.split(' ')[1]);
+  };
+  return { queries: count('query_duration'), upstream: count('upstream_duration'), workers: count('worker_wait') };
+}
+
 test.describe('K-means end-to-end', () => {
   test.beforeEach(({}, testInfo) => {
     const skip = skipWithoutApiToken();
@@ -74,6 +86,7 @@ test.describe('K-means end-to-end', () => {
 
     const alert4ml = await datasourceByName(request, ALERT4ML_DS_NAME);
     const base = await datasourceByName(request, TESTDATA_DS_NAME);
+    const before = await queryCounters(request, alert4ml.type);
     const now = Math.floor(Date.now() / 60_000) * 60_000;
     const refId = 'A';
     const queryModel = {
@@ -141,6 +154,11 @@ test.describe('K-means end-to-end', () => {
     expect(signals).toHaveLength(timestamps.length);
     expect(signals.every((value) => value === null || value === 0 || value === 1)).toBe(true);
     expect(timestamps.slice(1).every((timestamp, index) => timestamp - timestamps[index] === 60_000)).toBe(true);
+
+    const after = await queryCounters(request, alert4ml.type);
+    expect(after.queries).toBeGreaterThan(before.queries);
+    expect(after.upstream).toBeGreaterThan(before.upstream);
+    expect(after.workers).toBeGreaterThan(before.workers);
 
     const noDataResponse = await request.post('/api/ds/query', {
       data: {
