@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::{KmeansOptions, FEATURE_CONTEXT_POINTS};
 use crate::ensemble::KmeansEnsemble;
-use crate::features::{build_features, FeatureVector};
+use crate::features::{build_features, FeaturePoint, FeatureVector};
 use crate::model::KmeansModel;
 use crate::storage::{load_ensemble, save_ensemble};
 
@@ -114,16 +114,59 @@ fn persisted_matches(ensemble: &KmeansEnsemble, interval_ms: i64, anchor: i64) -
         && ensemble.models.first().map(|m| m.window_end) == Some(anchor)
 }
 
-fn deterministic_sample(vectors: &[FeatureVector], limit: usize) -> Vec<FeatureVector> {
-    if vectors.len() <= limit {
-        return vectors.to_vec();
+struct TrainingIndex<'a> {
+    points: Vec<&'a FeaturePoint>,
+    sorted: bool,
+    earliest: i64,
+}
+
+impl<'a> TrainingIndex<'a> {
+    fn new(features: &'a [Option<FeaturePoint>]) -> Self {
+        let points: Vec<_> = features.iter().flatten().collect();
+        // A non-finite timestamp can split otherwise ordered runs. Preserve
+        // input order for that case rather than changing deterministic samples.
+        let sorted = points.is_sorted_by_key(|p| p.timestamp.floor() as i64);
+        let earliest = if sorted {
+            points.first().map(|p| p.timestamp.floor() as i64)
+        } else {
+            points.iter().map(|p| p.timestamp.floor() as i64).min()
+        }
+        .unwrap_or(i64::MAX);
+        Self {
+            points,
+            sorted,
+            earliest,
+        }
     }
-    (0..limit)
-        .map(|i| {
-            let index = i * vectors.len() / limit;
-            vectors[index]
-        })
-        .collect()
+
+    fn window(&self, start: i64, end: i64) -> std::borrow::Cow<'_, [&'a FeaturePoint]> {
+        if self.sorted {
+            let lo = self
+                .points
+                .partition_point(|p| (p.timestamp.floor() as i64) < start);
+            let hi = self
+                .points
+                .partition_point(|p| (p.timestamp.floor() as i64) < end);
+            std::borrow::Cow::Borrowed(&self.points[lo..hi])
+        } else {
+            std::borrow::Cow::Owned(
+                self.points
+                    .iter()
+                    .copied()
+                    .filter(|p| (start..end).contains(&(p.timestamp.floor() as i64)))
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn deterministic_sample(points: &[&FeaturePoint], limit: usize, vectors: &mut Vec<FeatureVector>) {
+    vectors.clear();
+    if points.len() <= limit {
+        vectors.extend(points.iter().map(|p| p.values));
+    } else {
+        vectors.extend((0..limit).map(|i| points[i * points.len() / limit].values));
+    }
 }
 
 fn train_ensemble(
@@ -138,29 +181,25 @@ fn train_ensemble(
         return Err(RsodError::Cancelled);
     }
     let features = build_features(history_timestamps, history_values, interval_ms)?;
-    let mut models = Vec::with_capacity(options.max_models);
+    let index = TrainingIndex::new(&features);
+    let mut vectors = Vec::new();
+    let mut models = Vec::new();
+    let expected_vectors =
+        (options.train_window_secs as u64 * 1000).div_ceil(interval_ms as u64) as usize;
     for offset in 0..options.max_models {
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(RsodError::Cancelled);
         }
-        let window_end = anchor - offset as i64 * options.retrain_every_secs;
-        let window_start = window_end - options.train_window_secs;
-        let vectors: Vec<FeatureVector> = features
-            .iter()
-            .flatten()
-            .filter(|point| {
-                let ts = point.timestamp.floor() as i64;
-                ts >= window_start && ts < window_end
-            })
-            .map(|point| point.values)
-            .collect();
-        let expected_vectors =
-            ((options.train_window_secs * 1000 + interval_ms - 1) / interval_ms) as usize;
-        let coverage = if expected_vectors == 0 {
-            0.0
-        } else {
-            vectors.len() as f64 / expected_vectors as f64
+        let Some(window_end) = anchor.checked_sub(offset as i64 * options.retrain_every_secs)
+        else {
+            break;
         };
+        if window_end <= index.earliest {
+            break;
+        }
+        let window_start = window_end.saturating_sub(options.train_window_secs);
+        let points = index.window(window_start, window_end);
+        let coverage = points.len() as f64 / expected_vectors as f64;
         // `min_train_vectors` is tuned for the default one-minute grid. A
         // complete six-hour window contains only 72 vectors at 5m and 24 at
         // 15m, so requiring the absolute default of 120 would keep every
@@ -170,10 +209,10 @@ fn train_ensemble(
         let coverage_vector_target =
             ((expected_vectors as f64 * MIN_TRAIN_COVERAGE).ceil() as usize).max(2);
         let required_vectors = options.min_train_vectors.min(coverage_vector_target);
-        if vectors.len() < required_vectors || coverage < MIN_TRAIN_COVERAGE {
+        if points.len() < required_vectors || coverage < MIN_TRAIN_COVERAGE {
             continue;
         }
-        let vectors = deterministic_sample(&vectors, options.max_train_vectors);
+        deterministic_sample(&points, options.max_train_vectors, &mut vectors);
         models.push(KmeansModel::train_with_cancel(
             &vectors,
             window_start,
@@ -454,6 +493,47 @@ mod tests {
             let refitted = fit(end, &revised, &options);
             assert_eq!(refitted.models[0], rolling.models[0]);
             assert_ne!(refitted, rolling);
+        }
+    }
+
+    #[test]
+    fn indexed_windows_match_full_scan_with_gaps_boundaries_and_reordered_runs() {
+        let mut features: Vec<_> = (0..50)
+            .map(|i| {
+                (i % 7 != 0).then_some(FeaturePoint {
+                    timestamp: i as f64 - 10.5,
+                    source_index: i,
+                    values: [i as f64; 6],
+                })
+            })
+            .collect();
+        let mut actual = Vec::new();
+        for sorted in [true, false] {
+            if !sorted {
+                features.rotate_left(20);
+            }
+            let index = TrainingIndex::new(&features);
+            assert_eq!(index.sorted, sorted);
+            for end in -12..45 {
+                let start = end - 15;
+                let full: Vec<_> = features
+                    .iter()
+                    .flatten()
+                    .filter(|p| (start..end).contains(&(p.timestamp.floor() as i64)))
+                    .map(|p| p.values)
+                    .collect();
+                for limit in [2, 11, 100] {
+                    let expected: Vec<_> = if full.len() <= limit {
+                        full.clone()
+                    } else {
+                        (0..limit).map(|i| full[i * full.len() / limit]).collect()
+                    };
+                    let points = index.window(start, end);
+                    assert_eq!(points.len(), full.len());
+                    deterministic_sample(&points, limit, &mut actual);
+                    assert_eq!(actual, expected);
+                }
+            }
         }
     }
 

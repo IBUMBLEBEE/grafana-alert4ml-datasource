@@ -47,6 +47,11 @@ impl KmeansOptions {
                 "maxModels and minModelsForAlert must be > 0",
             ));
         }
+        if self.checked_history_duration_ms().is_none() {
+            return Err(rsod_core::RsodError::Validation(
+                "K-means history duration exceeds millisecond range",
+            ));
+        }
         if self.min_models_for_alert > self.max_models {
             return Err(rsod_core::RsodError::Validation(
                 "minModelsForAlert must be <= maxModels",
@@ -70,11 +75,37 @@ impl KmeansOptions {
         Ok(())
     }
 
+    fn checked_history_duration_ms(&self) -> Option<i64> {
+        // Include one extra period for alignment to the retraining grid.
+        let periods = i64::try_from(self.max_models).ok()?;
+        self.retrain_every_secs
+            .checked_mul(periods)?
+            .checked_add(self.train_window_secs)?
+            .checked_mul(1000)
+    }
+
     pub fn history_duration_ms(&self, _interval_ms: i64) -> i64 {
-        let coverage_secs = self.train_window_secs
-            + self.retrain_every_secs * self.max_models.saturating_sub(1) as i64;
-        // Add one alignment period because the newest training window ends on
-        // the prior retrain grid boundary, not necessarily at panel start.
-        (coverage_secs + self.retrain_every_secs) * 1000
+        self.checked_history_duration_ms().unwrap_or(i64::MAX)
+    }
+}
+
+#[test]
+fn rejects_history_duration_overflow_before_training() {
+    for options in [
+        KmeansOptions {
+            max_models: usize::MAX,
+            ..Default::default()
+        },
+        KmeansOptions {
+            train_window_secs: i64::MAX,
+            ..Default::default()
+        },
+        KmeansOptions {
+            retrain_every_secs: i64::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(options.validate().is_err());
+        assert_eq!(options.history_duration_ms(60000), i64::MAX);
     }
 }
