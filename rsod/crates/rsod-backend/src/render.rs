@@ -336,7 +336,7 @@ pub fn render_frame_with_forecast(frame: &mut Frame, ref_id: &str, series_name: 
 /// `removeNonAnomalyFields`: keep only the Time field, any time-typed column
 /// and the anomaly columns (Go's `field.Type() == FieldTypeTime` check).
 pub fn remove_non_anomaly_fields(frame: &mut Frame) -> rsod_core::Result<()> {
-    // Fields do not implement Clone — rebuild the survivors via `slice_field`
+    // Fields do not implement Clone — rebuild the survivors via `clone_field`
     // into a fresh frame (the SDK exposes no way to replace the field vec).
     let kept: Vec<Field> = frame
         .fields()
@@ -351,7 +351,7 @@ pub fn remove_non_anomaly_fields(frame: &mut Frame) -> rsod_core::Result<()> {
                 || f.name
                     .eq_ignore_ascii_case(constant::GF_FRAME_RESULT_NAME_ANOMALY)
         })
-        .map(|f| crate::frame_ops::slice_field(f, 0, f.values().len()))
+        .map(crate::frame_ops::clone_field)
         .collect::<Result<Vec<_>, _>>()?;
     let mut out = Frame::new(frame.name.clone());
     out.meta = frame.meta.clone();

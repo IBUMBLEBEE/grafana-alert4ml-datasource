@@ -4,10 +4,10 @@
 //! converter.go`, `pkg/rsod/rsod.go`). The plugin works on the SDK's arrow2
 //! arrays; every helper here is a pure function over a `Frame`.
 
-use grafana_plugin_sdk::arrow2::array::growable::{make_growable, Growable};
+use grafana_plugin_sdk::arrow2::array::growable::make_growable;
 use grafana_plugin_sdk::arrow2::array::{
-    BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, PrimitiveArray, UInt64Array,
-    Utf8Array,
+    Array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, PrimitiveArray,
+    UInt64Array, Utf8Array,
 };
 use grafana_plugin_sdk::arrow2::datatypes::{DataType, TimeUnit};
 use grafana_plugin_sdk::data::{Field, Frame};
@@ -286,49 +286,38 @@ pub fn filter_field_by_indices(field: &Field, indices: &[usize]) -> rsod_core::R
     for &i in indices {
         growable.extend(0, i, 1);
     }
-    field_from_growable(field, growable)
+    field_from_array(field, growable.as_box().as_ref())
 }
 
-/// Rebuild a field keeping rows in `[start, start+len)` (type-preserving).
-pub fn slice_field(field: &Field, start: usize, len: usize) -> rsod_core::Result<Field> {
-    let array = field.values();
-    let mut growable = make_growable(&[array], true, len);
-    if len > 0 {
-        growable.extend(0, start, len);
-    }
-    field_from_growable(field, growable)
+/// Clone Arrow handles for whole columns. Values, offsets and validity
+/// bitmaps share their immutable buffers. Subsets still materialize their
+/// own buffers so a small cached range cannot pin an entire response.
+pub fn clone_field(field: &Field) -> rsod_core::Result<Field> {
+    field_from_array(field, field.values())
 }
 
-/// Materialize a growable into a `Field`, preserving labels and config.
-///
-/// The SDK can only build a `Field` from a concrete `T: Array + 'static`
-/// (neither `Box<dyn Array>` nor `&dyn Array` is `'static`), so the growable
-/// output is downcast to the concrete array types the plugin deals with.
-fn field_from_growable<'a>(
-    field: &Field,
-    mut growable: Box<dyn Growable + 'a>,
-) -> rsod_core::Result<Field> {
-    let boxed = growable.as_box();
+/// The SDK needs a concrete array type to construct the field.
+fn field_from_array(field: &Field, array: &dyn Array) -> rsod_core::Result<Field> {
     let name = field.name.clone();
-    let mut out: Field = if let Some(arr) = boxed.as_any().downcast_ref::<Float64Array>() {
+    let mut out: Field = if let Some(arr) = array.as_any().downcast_ref::<Float64Array>() {
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<Float32Array>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<Float32Array>() {
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<PrimitiveArray<i64>>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<PrimitiveArray<i64>>() {
         // Int64 values and Timestamp(ns/ms) arrays are all i64 primitives.
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<Int32Array>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<Int32Array>() {
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<UInt64Array>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<UInt64Array>() {
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<BooleanArray>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<BooleanArray>() {
         arr.clone().try_into_field(name)
-    } else if let Some(arr) = boxed.as_any().downcast_ref::<Utf8Array<i32>>() {
+    } else if let Some(arr) = array.as_any().downcast_ref::<Utf8Array<i32>>() {
         arr.clone().try_into_field(name)
     } else {
         return Err(rsod_core::RsodError::Preprocessing(format!(
             "unsupported field type for rebuild: {:?}",
-            boxed.data_type()
+            array.data_type()
         )));
     }
     .classify(ErrorKind::InvalidData, "rebuild field")?;
@@ -356,5 +345,5 @@ pub fn concat_fields(left: &Field, right: &Field) -> rsod_core::Result<Field> {
     if !right_arr.is_empty() {
         growable.extend(1, 0, right_arr.len());
     }
-    field_from_growable(left, growable)
+    field_from_array(left, growable.as_box().as_ref())
 }

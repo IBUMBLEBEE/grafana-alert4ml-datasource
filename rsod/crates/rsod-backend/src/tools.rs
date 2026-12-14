@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use grafana_plugin_sdk::data::Frame;
 
 use crate::contract::HistoryTimeRange;
-use crate::frame_ops::{field_time_ns, filter_field_by_indices, slice_field};
+use crate::frame_ops::{clone_field, field_time_ns, filter_field_by_indices};
 
 pub const DEFAULT_MAX_DATA_POINTS: i64 = 1500;
 
@@ -317,13 +317,12 @@ fn frame_with_fields(src: &Frame, fields: Vec<grafana_plugin_sdk::data::Field>) 
     frame
 }
 
-/// Deep-copy a frame by rebuilding every field (the SDK's `Field`/`Frame`
-/// deliberately do not implement `Clone`).
+/// Copy frame metadata while sharing immutable Arrow buffers.
 pub fn clone_frame(src: &Frame) -> rsod_core::Result<Frame> {
     let fields = src
         .fields()
         .iter()
-        .map(|f| slice_field(f, 0, f.values().len()))
+        .map(clone_field)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(frame_with_fields(src, fields))
 }

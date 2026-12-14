@@ -1014,6 +1014,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_cache_hits_share_buffers_and_preserve_nulls_timestamps_and_labels() {
+        use grafana_plugin_sdk::{arrow2::array::Float64Array, prelude::*};
+        let mut values = [Some(1.5), None, Some(2.5)].into_opt_field("Value");
+        values.labels.insert("host".into(), "node-1".into());
+        let frame = grafana_plugin_sdk::data::Frame::new("cpu")
+            .with_field([ts(1000), ts(2000), ts(3000)].into_field("Time"))
+            .with_field(values);
+        let source = GrafanaQueryDataResponse {
+            results: HashMap::from([(
+                "A".to_owned(),
+                GrafanaDataResponse {
+                    frames: vec![frame],
+                },
+            )]),
+        };
+        let stored = clone_query_response(&source).unwrap();
+        let mut hit = clone_query_response(&stored).unwrap();
+        let pointer = |response: &GrafanaQueryDataResponse| {
+            response.results["A"].frames[0].fields()[1]
+                .values()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .values()
+                .as_ptr()
+        };
+        assert_eq!(pointer(&source), pointer(&stored));
+        assert_eq!(pointer(&stored), pointer(&hit));
+        drop(source);
+        let fields = hit.results.get_mut("A").unwrap().frames[0].fields_mut();
+        assert_eq!(
+            crate::frame_ops::field_time_ns(&fields[0]),
+            vec![
+                Some(1_000_000_000),
+                Some(2_000_000_000),
+                Some(3_000_000_000)
+            ]
+        );
+        assert_eq!(
+            crate::frame_ops::field_f64s(&fields[1]).unwrap(),
+            vec![Some(1.5), None, Some(2.5)]
+        );
+        assert_eq!(fields[1].labels["host"], "node-1");
+        fields[1].labels.clear();
+        assert_eq!(
+            stored.results["A"].frames[0].fields()[1].labels["host"],
+            "node-1"
+        );
+    }
+
     fn sample_frame_rsp() -> GrafanaQueryDataResponse {
         use grafana_plugin_sdk::data::IntoField;
         let times = vec![1_700_000_000_000_i64, 1_700_000_060_000];
