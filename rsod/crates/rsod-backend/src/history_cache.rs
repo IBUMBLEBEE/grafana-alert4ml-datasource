@@ -201,6 +201,13 @@ type LookupHit = (
     Arc<GrafanaQueryDataResponse>,
 );
 
+pub(crate) fn resident_bytes() -> usize {
+    global()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .used_bytes
+}
+
 fn global() -> &'static Mutex<HistoryCache> {
     static CACHE: OnceLock<Mutex<HistoryCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HistoryCache::new(DEFAULT_CAPACITY, DEFAULT_TTL)))
@@ -572,12 +579,19 @@ async fn query_upstream(
     client: &GrafanaClient,
     body: &ProxyQueryBody,
 ) -> rsod_core::Result<GrafanaQueryDataResponse> {
+    let wait = crate::metrics::UPSTREAM_WAIT.start_timer();
     let _permit = UPSTREAM_REQUEST_LIMIT
         .clone()
         .acquire_owned()
         .await
         .classify(ErrorKind::Internal, "acquire upstream permit")?;
-    client.data_source_query(body).await
+    wait.observe_duration();
+    let _timer = crate::metrics::UPSTREAM.start_timer();
+    let result = client.data_source_query(body).await;
+    if result.is_err() {
+        crate::metrics::UPSTREAM_ERRORS.inc();
+    }
+    result
 }
 
 /// Fetch a fixed-resolution range in bounded, sequential chunks. Sequential
@@ -670,6 +684,11 @@ async fn get_or_fetch_with_mode(
         None => try_hydrate_from_persist(&client.storage, key, req_from, req_to).await,
     };
 
+    crate::metrics::cache_lookup(match plan_and_cached.as_ref().map(|hit| hit.0) {
+        Some(SlidePlan::Cover) => "cover",
+        Some(SlidePlan::Miss) | None => "miss",
+        Some(_) => "partial",
+    });
     if let Some((plan, cached_from, cached_to, cached_rsp)) = plan_and_cached {
         match plan {
             SlidePlan::Cover => {

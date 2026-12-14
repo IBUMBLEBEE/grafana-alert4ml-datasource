@@ -1,0 +1,151 @@
+//! Only fixed operation names and outcomes are exported, never request data.
+use prometheus::{
+    core::Collector, Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts,
+    TextEncoder,
+};
+use std::sync::LazyLock;
+
+fn histogram(name: &str, help: &str) -> Histogram {
+    Histogram::with_opts(HistogramOpts::new(name, help).buckets(vec![
+        0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1., 2., 5., 10., 30., 60.,
+    ]))
+    .expect("static histogram definition")
+}
+
+pub static QUERY: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        "alert4ml_query_duration_seconds",
+        "Time spent handling a Grafana query.",
+    )
+});
+pub static UPSTREAM: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        "alert4ml_upstream_duration_seconds",
+        "Time spent fetching an upstream response after admission.",
+    )
+});
+pub static WORKER_WAIT: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        "alert4ml_worker_wait_seconds",
+        "Time waiting for a detector worker permit.",
+    )
+});
+pub static UPSTREAM_WAIT: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        "alert4ml_upstream_wait_seconds",
+        "Time waiting for an upstream permit.",
+    )
+});
+
+pub static QUERY_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new("alert4ml_query_errors_total", "Failed Grafana queries.").unwrap()
+});
+pub static UPSTREAM_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new("alert4ml_upstream_errors_total", "Failed upstream calls.").unwrap()
+});
+static CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counts = IntCounterVec::new(
+        Opts::new(
+            "alert4ml_history_lookups_total",
+            "History lookups by usable window overlap.",
+        ),
+        &["result"],
+    )
+    .unwrap();
+    for result in ["cover", "partial", "miss"] {
+        counts.with_label_values(&[result]);
+    }
+    counts
+});
+static READINESS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let counts = IntCounterVec::new(
+        Opts::new(
+            "alert4ml_kmeans_series_total",
+            "K-means series evaluations by model readiness.",
+        ),
+        &["state"],
+    )
+    .unwrap();
+    for state in ["ready", "warming_up", "unavailable"] {
+        counts.with_label_values(&[state]);
+    }
+    counts
+});
+
+pub fn cache_lookup(result: &'static str) {
+    CACHE.with_label_values(&[result]).inc();
+}
+
+pub fn readiness(state: &rsod_core::DetectionReadiness) {
+    use rsod_core::DetectionReadiness::*;
+    READINESS
+        .with_label_values(&[match state {
+            Ready => "ready",
+            WarmingUp => "warming_up",
+            Unavailable => "unavailable",
+        }])
+        .inc();
+}
+
+pub fn encode() -> prometheus::Result<Vec<u8>> {
+    let bytes = IntGauge::new(
+        "alert4ml_history_cache_bytes",
+        "Estimated bytes retained by the history LRU.",
+    )?;
+    bytes.set(crate::history_cache::resident_bytes() as i64);
+    let usage = IntCounterVec::new(
+        Opts::new(
+            "alert4ml_models_total",
+            "Nonempty training runs and model reuse events.",
+        ),
+        &["algorithm", "event"],
+    )?;
+    for (name, counts) in [
+        ("kmeans", rsod_kmeans::MODEL_USAGE.counts()),
+        ("forecast", rsod_forecaster::MODEL_USAGE.counts()),
+    ] {
+        usage.with_label_values(&[name, "trained"]).inc_by(counts.0);
+        usage.with_label_values(&[name, "reused"]).inc_by(counts.1);
+    }
+    let collectors: [&dyn Collector; 10] = [
+        &*QUERY,
+        &*UPSTREAM,
+        &*WORKER_WAIT,
+        &*UPSTREAM_WAIT,
+        &*QUERY_ERRORS,
+        &*UPSTREAM_ERRORS,
+        &*CACHE,
+        &*READINESS,
+        &bytes,
+        &usage,
+    ];
+    let families: Vec<_> = collectors
+        .into_iter()
+        .flat_map(Collector::collect)
+        .collect();
+    let mut output = Vec::new();
+    TextEncoder::new().encode(&families, &mut output)?;
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_cumulative_metrics_with_fixed_labels() {
+        let before = QUERY.get_sample_count();
+        QUERY.observe(0.023);
+        cache_lookup("partial");
+        readiness(&rsod_core::DetectionReadiness::WarmingUp);
+        for _ in 0..2 {
+            let text = String::from_utf8(encode().unwrap()).unwrap();
+            assert!(text.contains("# TYPE alert4ml_query_duration_seconds histogram"));
+            assert!(text.contains("alert4ml_history_cache_bytes "));
+            assert!(text.contains("alert4ml_models_total{algorithm=\"forecast\",event=\"reused\"}"));
+            assert!(text.contains("alert4ml_kmeans_series_total{state=\"warming_up\"}"));
+            assert!(text.contains("alert4ml_history_lookups_total{result=\"partial\"}"));
+            assert!(QUERY.get_sample_count() > before);
+        }
+    }
+}

@@ -223,6 +223,7 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             .and_then(|db| load_ensemble(db, &req.uuid, anchor))
             .filter(|saved| persisted_matches(saved, req.interval_ms, anchor))
         {
+            crate::MODEL_USAGE.record_reuse();
             return Ok(saved);
         }
         #[cfg(test)]
@@ -237,6 +238,9 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         )?;
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(RsodError::Cancelled);
+        }
+        if !ensemble.models.is_empty() {
+            crate::MODEL_USAGE.record_training();
         }
         if let Some(db) = storage.filter(|_| !ensemble.models.is_empty()) {
             // Storage outages degrade to the bounded in-process snapshot; a
@@ -261,6 +265,7 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             .as_ref()
             .filter(|cached| persisted_matches(cached, req.interval_ms, anchor))
         {
+            crate::MODEL_USAGE.record_reuse();
             cached.clone()
         } else {
             let trained = train_or_load()?;

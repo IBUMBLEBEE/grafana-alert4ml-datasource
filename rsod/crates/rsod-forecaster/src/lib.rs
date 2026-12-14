@@ -441,6 +441,7 @@ pub fn forecast_with_storage(
     // First try to load model from database
     if let Some(db) = storage {
         if let Ok(model) = load_model_from_db(db, &options.uuid) {
+            MODEL_USAGE.record_reuse();
             // Residual std must be computed on the training set (history), not on the
             // current evaluation window — using current-data residuals would be data leakage.
             let history_pred = model.predict(&matrix_history, true);
@@ -478,6 +479,7 @@ pub fn forecast_with_storage(
     model
         .fit(&matrix_history, &history_targets, None, None)
         .classify(ErrorKind::Detection, "fit forecast model")?;
+    MODEL_USAGE.record_training();
     // After training, save model to database
     if let Some(db) = storage {
         let json = model
@@ -628,3 +630,7 @@ mod tests {
         metrics.assert_default(baseline_mae, baseline_rmse);
     }
 }
+
+/// Completed training runs and successfully reused models.
+pub static MODEL_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
+    std::sync::LazyLock::new(Default::default);

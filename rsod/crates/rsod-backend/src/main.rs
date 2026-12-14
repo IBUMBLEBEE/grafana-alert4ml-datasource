@@ -16,6 +16,7 @@ mod frame_ops;
 mod health;
 mod history_cache;
 mod instances;
+mod metrics;
 mod pipeline;
 mod plugin;
 mod render;

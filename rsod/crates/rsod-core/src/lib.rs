@@ -7,6 +7,7 @@ pub mod preprocessing;
 pub mod season;
 pub mod traits;
 pub mod types;
+pub mod usage;
 pub mod uuid_util;
 
 // Re-export commonly used items at the crate root for convenience.

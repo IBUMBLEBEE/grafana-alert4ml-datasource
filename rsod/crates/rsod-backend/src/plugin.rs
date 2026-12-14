@@ -53,23 +53,31 @@ impl backend::DataService for PluginService {
                     let instance_settings = instance_settings.clone();
                     let ref_id = query.ref_id.clone();
                     async move {
-                        let settings = instance_settings.as_ref().ok_or_else(|| {
-                            QueryError::new(
-                                ref_id.clone(),
-                                RsodError::Validation("Missing datasource instance settings"),
-                            )
-                        })?;
-                        tracing::debug!(
-                            ref_id = %ref_id,
-                            trial_mode = settings.json_data.trial_mode,
-                            "query received datasource settings"
-                        );
-                        let client = instances
-                            .client(org, settings)
-                            .map_err(|e| QueryError::new(ref_id.clone(), e))?;
-                        crate::pipeline::process_query(&client, query)
-                            .await
-                            .map_err(|source| QueryError::new(ref_id, source))
+                        let _timer = crate::metrics::QUERY.start_timer();
+                        let response = async {
+                            let settings = instance_settings.as_ref().ok_or_else(|| {
+                                QueryError::new(
+                                    ref_id.clone(),
+                                    RsodError::Validation("Missing datasource instance settings"),
+                                )
+                            })?;
+                            tracing::debug!(
+                                ref_id = %ref_id,
+                                trial_mode = settings.json_data.trial_mode,
+                                "query received datasource settings"
+                            );
+                            let client = instances
+                                .client(org, settings)
+                                .map_err(|e| QueryError::new(ref_id.clone(), e))?;
+                            crate::pipeline::process_query(&client, query)
+                                .await
+                                .map_err(|source| QueryError::new(ref_id, source))
+                        }
+                        .await;
+                        if response.is_err() {
+                            crate::metrics::QUERY_ERRORS.inc();
+                        }
+                        response
                     }
                 })
                 .collect::<FuturesOrdered<_>>(),
@@ -105,12 +113,13 @@ impl backend::DiagnosticsService for PluginService {
         })
     }
 
-    type CollectMetricsError = Infallible;
+    type CollectMetricsError = prometheus::Error;
 
     async fn collect_metrics(
         &self,
         _request: backend::CollectMetricsRequest<Self>,
     ) -> Result<backend::CollectMetricsResponse, Self::CollectMetricsError> {
-        Ok(backend::CollectMetricsResponse::new(None))
+        let payload = backend::MetricsPayload::prometheus(crate::metrics::encode()?);
+        Ok(backend::CollectMetricsResponse::new(Some(payload)))
     }
 }

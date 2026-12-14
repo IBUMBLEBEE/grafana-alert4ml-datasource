@@ -36,8 +36,17 @@
 | P3   | 单测通过     | [每个查询创建 HTTP 客户端](../rsod/crates/rsod-backend/src/plugin.rs)，跨查询无法复用连接                                               | 已共享 HTTP 客户端，按请求设置认证信息。单测验证连接池共享、认证头和缓存范围独立。待用实际流量统计连接数                                                          |
 | P4   | 单测通过     | 历史缓存缺少字节预算，查询点数检查过晚                                                                                                  | [历史缓存](../rsod/crates/rsod-backend/src/history_cache.rs) 限制单条和总字节数。K-means 按分片、去重合并结果和写入前的实际点数检查预算，当前窗口计入历史已用点数 |
 | P5   | 本地集成通过 | 普通检测可能阻塞 Tokio，数据库单连接串行执行                                                                                            | 普通检测和 K-means 各有 2 个阻塞任务许可。[数据库工作线程](../rsod/crates/rsod-storage/src/model.rs) 有界排队，已验证行锁超时和恢复。多面板负载下的排队时间待测   |
-| P6   | 待补齐       | [collect_metrics](../rsod/crates/rsod-backend/src/plugin.rs) 返回空指标                                                                 | 增加查询与上游延迟直方图、失败计数、缓存命中及字节数、训练与模型复用、排队、预热比例。避免以查询文本或序列名作为指标标签                                          |
+| P6   | 单测通过     | Grafana 诊断接口未返回运行指标                                                                                                          | [指标导出](../rsod/crates/rsod-backend/src/metrics.rs) 已覆盖查询、上游、排队、历史缓存、模型复用和预热。固定标签集合，待 Grafana 端到端抓取                      |
 | P7   | 待补齐       | [发布流程](../.github/workflows/release.yml) 缺少自动化测试门禁                                                                         | 在 PR 和发布前执行前端类型、lint、Jest、Rust 测试及发布配置构建检查。复核已有精度失败记录，保留原断言                                                             |
+
+### P6 指标口径
+
+Grafana 通过 `/api/plugins/ibumblebee-alert4ml-datasource/metrics` 获取插件进程累计指标。所有名称均带 `alert4ml_` 前缀，重启后重新计数。指标不携带组织、实例、查询文本或序列名。
+
+- `query_duration_seconds` 和 `upstream_duration_seconds` 分别统计每个查询和每次上游请求的耗时。对应的 `query_errors_total` 和 `upstream_errors_total` 只统计返回错误的调用。上游耗时不含等待许可的时间。
+- `worker_wait_seconds` 和 `upstream_wait_seconds` 记录获取检测许可和上游许可的耗时。
+- `history_cache_bytes` 是内存缓存的估算字节数。`history_lookups_total` 按完全覆盖、部分复用和未命中分类，包含从 PostgreSQL 恢复的历史。
+- `models_total` 按算法区分训练和复用。K-means 以非空模型集合为单位。对同一时间范围内的 `kmeans_series_total` 增量求和，用其中 `state="warming_up"` 的增量除以总量得到预热比例。没有评估时比例无定义。
 
 ## P2 · 检测质量与编辑体验
 

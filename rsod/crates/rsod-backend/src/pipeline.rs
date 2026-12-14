@@ -226,10 +226,12 @@ async fn process_regular_query(
         .await
         .context("datasource query")?;
 
+    let wait = crate::metrics::WORKER_WAIT.start_timer();
     let permit = REGULAR_WORKERS
         .acquire()
         .await
         .classify(ErrorKind::Internal, "acquire detection worker")?;
+    wait.observe_duration();
     let storage = client.storage.clone();
     let query_json = query_json.clone();
     let mut guard = CancellationGuard::new();
@@ -445,11 +447,13 @@ async fn process_history_current_dual_query(
 
         let hyper_params = query_json.hyper_params.clone();
         let interval_ms = current_body.interval_ms;
+        let wait = crate::metrics::WORKER_WAIT.start_timer();
         let permit = KMEANS_WORKER_LIMIT
             .clone()
             .acquire_owned()
             .await
             .classify(ErrorKind::Internal, "acquire K-means worker")?;
+        wait.observe_duration();
         let mut cancellation_guard = CancellationGuard::new();
         let cancelled = cancellation_guard.flag();
         let storage = client.storage.clone();
@@ -476,6 +480,9 @@ async fn process_history_current_dual_query(
             }
         })?;
         let DetectOutput { mut result, method } = detected??;
+        if let Some(diagnostics) = &result.diagnostics {
+            crate::metrics::readiness(&diagnostics.readiness);
+        }
         if method == rsod_core::DetectionMethod::Clustering
             && query_json.render_mode() != RenderMode::AlertSignal
             && query_plan.display_interval_ms > query_plan.detect_interval_ms

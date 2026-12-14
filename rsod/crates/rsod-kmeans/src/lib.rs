@@ -10,3 +10,7 @@ pub use engine::{force_link, parse_kmeans_hyper_params, KmeansEngine};
 pub use ensemble::{EnsembleScore, KmeansEnsemble};
 pub use features::{build_features, FeaturePoint, FeatureVector};
 pub use model::KmeansModel;
+
+/// Completed training runs and successfully reused models.
+pub static MODEL_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
+    std::sync::LazyLock::new(Default::default);
