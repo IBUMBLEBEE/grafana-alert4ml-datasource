@@ -3,6 +3,8 @@
 //! Port of the former Go backend (`pkg/plugin/tools.go`). Duration/period
 //! parsing has moved to `rsod-core` (`parse_duration_ms`, `parse_periods`).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use grafana_plugin_sdk::data::Frame;
 
@@ -71,10 +73,16 @@ pub fn split_frame_by_time(
     to: DateTime<Utc>,
 ) -> rsod_core::Result<Frame> {
     if frame.fields().is_empty() {
-        return Err("frame is nil or has no fields".to_string().into());
+        return Err(rsod_core::RsodError::Preprocessing(
+            "frame is nil or has no fields".into(),
+        ));
     }
-    let from_ns = from.timestamp_nanos_opt().ok_or("timestamp out of range")?;
-    let to_ns = to.timestamp_nanos_opt().ok_or("timestamp out of range")?;
+    let from_ns = from
+        .timestamp_nanos_opt()
+        .ok_or(rsod_core::RsodError::Validation("timestamp out of range"))?;
+    let to_ns = to
+        .timestamp_nanos_opt()
+        .ok_or(rsod_core::RsodError::Validation("timestamp out of range"))?;
     // Prefer a named time column (Infinity JSON); fall back to field 0.
     let time_field = frame
         .fields()
@@ -146,7 +154,7 @@ pub fn build_targets_with_interval(
     to: DateTime<Utc>,
 ) -> rsod_core::Result<Vec<serde_json::Value>> {
     if interval_ms <= 0 {
-        return Err(format!("intervalMs must be > 0, got {}", interval_ms).into());
+        return Err(rsod_core::RsodError::Validation("intervalMs must be > 0"));
     }
     let max_data_points = max_data_points.max(1);
     let from_ms = from.timestamp_millis();
@@ -156,7 +164,9 @@ pub fn build_targets_with_interval(
         let mut obj = target
             .as_object()
             .cloned()
-            .ok_or_else(|| "target is not a JSON object".to_string())?;
+            .ok_or(rsod_core::RsodError::Validation(
+                "target is not a JSON object",
+            ))?;
         rewrite_embedded_time_range(&mut obj, from_ms, to_ms);
         obj.insert(
             "intervalMs".to_string(),
@@ -278,24 +288,22 @@ pub fn frame_series_key(f: &Frame) -> String {
     format!("{}|{}|", f.name, field_name)
 }
 
-/// Match by stable series identity. Ambiguous identities are rejected.
-pub fn match_history_frame<'a>(
-    history_frames: &'a [Frame],
-    current: &Frame,
-    _frame_idx: usize,
-) -> Option<&'a Frame> {
-    if current.fields().is_empty() {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesMatch {
+    Unique(usize),
+    Ambiguous,
+}
+
+/// Keep duplicate identities explicit so a lookup can never silently pick one.
+pub fn series_index(frames: &[Frame]) -> HashMap<String, SeriesMatch> {
+    let mut index = HashMap::with_capacity(frames.len());
+    for (position, frame) in frames.iter().enumerate() {
+        index
+            .entry(frame_series_key(frame))
+            .and_modify(|entry| *entry = SeriesMatch::Ambiguous)
+            .or_insert(SeriesMatch::Unique(position));
     }
-    let key = frame_series_key(current);
-    let mut matches = history_frames
-        .iter()
-        .filter(|history| frame_series_key(history) == key);
-    let matched = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    Some(matched)
+    index
 }
 
 /// Clone a frame preserving name and metadata (SDK frames carry refId in the
@@ -329,12 +337,11 @@ pub fn concat_frames(left: &Frame, right: &Frame) -> rsod_core::Result<Frame> {
         return clone_frame(right);
     }
     if left.fields().len() != right.fields().len() {
-        return Err(format!(
+        return Err(rsod_core::RsodError::Preprocessing(format!(
             "cannot concat frames with different field counts: {} vs {}",
             left.fields().len(),
             right.fields().len()
-        )
-        .into());
+        )));
     }
     let mut fields = Vec::with_capacity(left.fields().len());
     for (l, r) in left.fields().iter().zip(right.fields().iter()) {
@@ -359,7 +366,9 @@ pub fn body_for_time_range(
         let mut obj = target
             .as_object()
             .cloned()
-            .ok_or_else(|| "target is not a JSON object".to_string())?;
+            .ok_or(rsod_core::RsodError::Validation(
+                "target is not a JSON object",
+            ))?;
         rewrite_embedded_time_range(&mut obj, from_ms, to_ms);
         obj.insert("maxDataPoints".to_string(), serde_json::Value::from(max_dp));
         queries.push(serde_json::Value::Object(obj));
@@ -385,6 +394,29 @@ mod tests {
     use super::*;
     use crate::contract::HistoryTimeRange;
     use chrono::TimeZone;
+
+    #[test]
+    fn series_index_distinguishes_unique_missing_and_duplicate_keys() {
+        use grafana_plugin_sdk::data::IntoField;
+        let frame = |host: &str| {
+            let mut value = vec![1.0_f64].into_field("Value");
+            value.labels.insert("host".into(), host.into());
+            Frame::new("cpu")
+                .with_field(vec![0_i64].into_field("Time"))
+                .with_field(value)
+        };
+        let frames = [frame("a"), frame("b"), frame("a"), frame("a")];
+        let index = series_index(&frames);
+        assert_eq!(
+            index[&frame_series_key(&frame("b"))],
+            SeriesMatch::Unique(1)
+        );
+        assert_eq!(
+            index[&frame_series_key(&frame("a"))],
+            SeriesMatch::Ambiguous
+        );
+        assert!(!index.contains_key(&frame_series_key(&frame("c"))));
+    }
 
     #[test]
     fn history_default_applies_when_unset() {

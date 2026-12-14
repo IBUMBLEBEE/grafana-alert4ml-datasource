@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use polars::prelude::*;
-use rsod_core::{DetectionResult, RsodError, TimeSeriesInput};
+use rsod_core::{DetectionResult, TimeSeriesInput};
 use serde::{Deserialize, Serialize};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -103,11 +103,13 @@ impl BaselineConfig {
 
     pub fn validate(&self) -> rsod_core::Result<()> {
         if self.std_dev_multiplier <= 0.0 {
-            return Err("std_dev_multiplier must be > 0".into());
+            return Err(rsod_core::RsodError::Validation(
+                "std_dev_multiplier must be > 0",
+            ));
         }
         if let Some(p) = self.period_days {
             if p == 0 {
-                return Err("period_days must be > 0".into());
+                return Err(rsod_core::RsodError::Validation("period_days must be > 0"));
             }
         }
         Ok(())
@@ -322,7 +324,7 @@ pub fn dynamics_detect(
         Column::new("cur_value".into(), &cur_vals),
         Column::new("season_key".into(), &cur_keys),
     ])
-    .map_err(RsodError::other)?;
+    .map_err(crate::baseline_error)?;
 
     // ── empty history → cold start (all NaN) ──
     if history.is_empty() {
@@ -342,7 +344,7 @@ pub fn dynamics_detect(
         Column::new("value".into(), &hist_vals),
         Column::new("season_key".into(), &hist_keys),
     ])
-    .map_err(RsodError::other)?;
+    .map_err(crate::baseline_error)?;
 
     // ── Step 1–2: filter + group-by → population stats ──
     let multiplier = config.std_dev_multiplier;
@@ -377,26 +379,26 @@ pub fn dynamics_detect(
         }])
         .select([col("season_key"), col("baseline"), col("custom_std")])
         .collect()
-        .map_err(RsodError::other)?;
+        .map_err(crate::baseline_error)?;
 
     // Bucket → (μ, σ) for soft-transition lookups.
     let mut stats: HashMap<SeasonKey, (f64, f64)> = HashMap::new();
     {
         let keys = baseline_df
             .column("season_key")
-            .map_err(RsodError::other)?
+            .map_err(crate::baseline_error)?
             .i32()
-            .map_err(RsodError::other)?;
+            .map_err(crate::baseline_error)?;
         let means = baseline_df
             .column("baseline")
-            .map_err(RsodError::other)?
+            .map_err(crate::baseline_error)?
             .f64()
-            .map_err(RsodError::other)?;
+            .map_err(crate::baseline_error)?;
         let stds = baseline_df
             .column("custom_std")
-            .map_err(RsodError::other)?
+            .map_err(crate::baseline_error)?
             .f64()
-            .map_err(RsodError::other)?;
+            .map_err(crate::baseline_error)?;
         for i in 0..baseline_df.height() {
             if let (Some(k), Some(mu), Some(sig)) = (keys.get(i), means.get(i), stds.get(i)) {
                 if mu.is_finite() && sig.is_finite() {
@@ -424,23 +426,23 @@ pub fn dynamics_detect(
         ])
         .sort(["ts_ms"], Default::default())
         .collect()
-        .map_err(RsodError::other)?;
+        .map_err(crate::baseline_error)?;
 
     let ts_col = joined
         .column("ts_ms")
-        .map_err(RsodError::other)?
+        .map_err(crate::baseline_error)?
         .i64()
-        .map_err(RsodError::other)?;
+        .map_err(crate::baseline_error)?;
     let val_col = joined
         .column("cur_value")
-        .map_err(RsodError::other)?
+        .map_err(crate::baseline_error)?
         .f64()
-        .map_err(RsodError::other)?;
+        .map_err(crate::baseline_error)?;
     let key_col = joined
         .column("season_key")
-        .map_err(RsodError::other)?
+        .map_err(crate::baseline_error)?
         .i32()
-        .map_err(RsodError::other)?;
+        .map_err(crate::baseline_error)?;
 
     let n_rows = joined.height();
     let mut timestamps = Vec::with_capacity(n_rows);

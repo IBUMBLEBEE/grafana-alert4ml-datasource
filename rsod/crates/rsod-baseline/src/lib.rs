@@ -85,23 +85,24 @@ impl BaselineOptions {
     pub fn validate(&self) -> rsod_core::Result<()> {
         if let Some(level) = self.confidence_level {
             if level < 50.0 || level > 99.0 {
-                return Err(format!(
+                return Err(rsod_core::RsodError::InvalidConfig(format!(
                     "Confidence level must be between 50.0 and 99.0, current value: {}",
                     level
-                )
-                .into());
+                )));
             }
         }
         if let Some(interval) = self.interval_mins {
             if interval == 0 {
-                return Err("Time interval cannot be 0".to_string().into());
+                return Err(rsod_core::RsodError::Validation(
+                    "Time interval cannot be 0",
+                ));
             }
         }
         if let Some(multiplier) = self.std_dev_multiplier {
             if multiplier <= 0.0 {
-                return Err("Standard deviation multiplier must be greater than 0"
-                    .to_string()
-                    .into());
+                return Err(rsod_core::RsodError::Validation(
+                    "Standard deviation multiplier must be greater than 0",
+                ));
             }
         }
         Ok(())
@@ -146,27 +147,27 @@ fn input_to_dataframe(input: &TimeSeriesInput<'_>) -> DataFrame {
 fn dataframe_to_result(df: &DataFrame) -> rsod_core::Result<DetectionResult> {
     let timestamps: Vec<i64> = df
         .column(TIMESTAMP_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .i64()
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .into_iter()
         .map(|opt| opt.unwrap_or(0))
         .collect();
 
     let values: Vec<f64> = df
         .column(BASELINE_VALUE_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .f64()
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .into_iter()
         .map(|opt| opt.unwrap_or(f64::NAN))
         .collect();
 
     let anomaly_values: Vec<f64> = df
         .column(ANOMALY_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .f64()
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .into_iter()
         .map(|opt| opt.unwrap_or(f64::NAN))
         .collect();
@@ -177,18 +178,18 @@ fn dataframe_to_result(df: &DataFrame) -> rsod_core::Result<DetectionResult> {
 
     let lower_bound: Vec<f64> = df
         .column(LOWER_BOUND_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .f64()
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .into_iter()
         .map(|opt| opt.unwrap_or(f64::NAN))
         .collect();
 
     let upper_bound: Vec<f64> = df
         .column(UPPER_BOUND_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .f64()
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .into_iter()
         .map(|opt| opt.unwrap_or(f64::NAN))
         .collect();
@@ -236,13 +237,13 @@ pub fn calculate_dynamic_baseline(
                 lit(f64::NAN).alias(ANOMALY_COL), // For None type, anomaly flag is NaN (normal, compatible with Golang math.NaN)
             ])
             .collect()
-            .map_err(RsodError::other)?);
+            .map_err(baseline_error)?);
     }
 
     // --- Step 1: Calculate historical time window (based on minimum timestamp of df, look back) ---
     let current_start_ms: i64 = df
         .column(TIMESTAMP_COL)
-        .map_err(RsodError::other)?
+        .map_err(baseline_error)?
         .i64()
         .map_err(|_| RsodError::Preprocessing("timestamp column type invalid".into()))?
         .min()
@@ -494,9 +495,13 @@ pub fn calculate_dynamic_baseline(
         ])
         .sort_by_exprs([col(TIMESTAMP_COL)], SortMultipleOptions::default())
         .collect()
-        .map_err(RsodError::other)?;
+        .map_err(baseline_error)?;
 
     Ok(result)
+}
+
+fn baseline_error(source: polars::error::PolarsError) -> RsodError {
+    RsodError::external(rsod_core::ErrorKind::Detection, "compute baseline", source)
 }
 
 #[cfg(test)]

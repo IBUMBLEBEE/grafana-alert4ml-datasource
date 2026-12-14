@@ -7,7 +7,9 @@ pub fn aggregate_detection_for_display(
     display_interval_ms: i64,
 ) -> rsod_core::Result<DetectionResult> {
     if display_interval_ms <= 0 {
-        return Err("display interval must be > 0".to_string().into());
+        return Err(rsod_core::RsodError::Validation(
+            "display interval must be > 0",
+        ));
     }
     let n = input.timestamps.len();
     if input.anomalies.len() != n
@@ -15,7 +17,9 @@ pub fn aggregate_detection_for_display(
         || input.scores.as_ref().is_some_and(|v| v.len() != n)
         || input.validity.as_ref().is_some_and(|v| v.len() != n)
     {
-        return Err("detection vectors are not aligned".to_string().into());
+        return Err(rsod_core::RsodError::Detection(
+            "detection vectors are not aligned".into(),
+        ));
     }
     if n == 0 {
         return Ok(input.clone());

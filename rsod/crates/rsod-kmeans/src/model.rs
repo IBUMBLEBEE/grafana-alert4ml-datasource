@@ -215,6 +215,6 @@ mod tests {
         let err =
             KmeansModel::train_with_cancel(&[[0.0; 6], [1.0; 6]], 0, 1, 7, 100, Some(&cancelled))
                 .unwrap_err();
-        assert_eq!(err, rsod_core::RsodError::Cancelled);
+        assert!(matches!(err, rsod_core::RsodError::Cancelled));
     }
 }

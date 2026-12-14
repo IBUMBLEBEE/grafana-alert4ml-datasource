@@ -1,179 +1,177 @@
-use crate::db::{get_backend, DbBackend};
-use rsod_core::{ModelStorage, RsodError};
-use serde::{Deserialize, Serialize};
+use crate::db::{Database, Operation, Output};
+use postgres::Config;
+use rsod_core::{ErrorKind, ExternalResultExt, ModelStorage, Result, RsodError};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Model {
-    pub uuid: String,
-    pub artifacts: Vec<u8>,
+const TIMEOUT: Duration = Duration::from_secs(5);
+const QUEUE_DEPTH: usize = 4;
+
+struct Job {
+    key: String,
+    op: Operation,
+    deadline: Instant,
+    reply: mpsc::Sender<Result<Output>>,
 }
 
-impl Model {
-    pub fn new(uuid: String, artifacts: Vec<u8>) -> Self {
-        Self { uuid, artifacts }
-    }
-
-    pub fn write(&self) -> rsod_core::Result<()> {
-        crate::init_db()?;
-
-        let backend = get_backend();
-        match backend {
-            DbBackend::Sqlite(mutex) => self.write_sqlite(mutex),
-            DbBackend::Postgres(mutex) => self.write_postgres(mutex),
+/// Each worker owns a connection for its lifetime. In particular the synchronous
+/// PostgreSQL client is also *dropped* outside Tokio, even on eviction.
+fn worker(queue: Arc<Mutex<mpsc::Receiver<Job>>>, config: Option<Config>) {
+    let mut db = None;
+    let mut retry_at = Instant::now();
+    loop {
+        let job = {
+            let Ok(rx) = queue.lock() else { return };
+            let Ok(job) = rx.recv() else { return };
+            job
+        };
+        if Instant::now() >= job.deadline {
+            let _ = job.reply.send(Err(RsodError::external(
+                ErrorKind::Timeout,
+                "database queue",
+                mpsc::RecvTimeoutError::Timeout,
+            )));
+            continue;
         }
-    }
-
-    pub fn read(&mut self) -> rsod_core::Result<()> {
-        crate::init_db()?;
-
-        let backend = get_backend();
-        match backend {
-            DbBackend::Sqlite(mutex) => self.read_sqlite(mutex),
-            DbBackend::Postgres(mutex) => self.read_postgres(mutex),
+        if Instant::now() < retry_at && !matches!(job.op, Operation::Check) {
+            let _ = job
+                .reply
+                .send(Err(RsodError::Storage("database reconnect pending".into())));
+            continue;
         }
-    }
-
-    fn write_sqlite(
-        &self,
-        mutex: &std::sync::Mutex<rusqlite::Connection>,
-    ) -> rsod_core::Result<()> {
-        let db = mutex
-            .lock()
-            .map_err(|_| RsodError::Storage("Failed to lock SQLite database".into()))?;
-
-        let mut stmt = db
-            .prepare(
-                "INSERT OR REPLACE INTO models (uuid, artifacts, updated_at) \
-                 VALUES (?1, ?2, strftime('%s', 'now'))",
-            )
-            .map_err(|e| RsodError::Storage(format!("Prepare insert statement failed: {}", e)))?;
-
-        stmt.execute((&self.uuid, &self.artifacts))
-            .map_err(|e| RsodError::Storage(format!("Execute insert failed: {}", e)))?;
-        Ok(())
-    }
-
-    fn write_postgres(&self, mutex: &std::sync::Mutex<postgres::Client>) -> rsod_core::Result<()> {
-        let mut client = mutex
-            .lock()
-            .map_err(|_| RsodError::Storage("Failed to lock PostgreSQL client".into()))?;
-
-        client
-            .execute(
-                "INSERT INTO models (uuid, artifacts, updated_at) \
-                 VALUES ($1, $2, EXTRACT(EPOCH FROM NOW())::BIGINT) \
-                 ON CONFLICT (uuid) DO UPDATE SET artifacts = $2, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT",
-                &[&self.uuid, &self.artifacts],
-            )
-            .map_err(|e| {
-                RsodError::Storage(format!("PostgreSQL insert failed: {}", e))
-            })?;
-        Ok(())
-    }
-
-    fn read_sqlite(
-        &mut self,
-        mutex: &std::sync::Mutex<rusqlite::Connection>,
-    ) -> rsod_core::Result<()> {
-        let db = mutex
-            .lock()
-            .map_err(|_| RsodError::Storage("Failed to lock SQLite database".into()))?;
-
-        let mut stmt = db
-            .prepare("SELECT uuid, artifacts FROM models WHERE uuid = ?")
-            .map_err(|e| RsodError::Storage(format!("Prepare select statement failed: {}", e)))?;
-
-        let rows = stmt
-            .query_map([&self.uuid], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| RsodError::Storage(format!("Query map failed: {}", e)))?;
-
-        for row_result in rows {
-            let (uuid, artifacts) = row_result
-                .map_err(|e| RsodError::Storage(format!("Row processing failed: {}", e)))?;
-            self.uuid = uuid;
-            self.artifacts = artifacts;
-        }
-
-        Ok(())
-    }
-
-    fn read_postgres(
-        &mut self,
-        mutex: &std::sync::Mutex<postgres::Client>,
-    ) -> rsod_core::Result<()> {
-        let mut client = mutex
-            .lock()
-            .map_err(|_| RsodError::Storage("Failed to lock PostgreSQL client".into()))?;
-
-        let rows = client
-            .query(
-                "SELECT uuid, artifacts FROM models WHERE uuid = $1",
-                &[&self.uuid],
-            )
-            .map_err(|e| RsodError::Storage(format!("PostgreSQL query failed: {}", e)))?;
-
-        for row in rows {
-            self.uuid = row.get(0);
-            self.artifacts = row.get(1);
-        }
-
-        Ok(())
-    }
-}
-
-/// Global storage backend that delegates to the initialized database.
-///
-/// Uses the same global `DbBackend` as `Model::read` / `Model::write`.
-/// Implements `rsod_core::ModelStorage` so that other crates can
-/// depend only on the trait, not on concrete storage details.
-#[derive(Debug, Clone, Copy)]
-pub struct GlobalStorage;
-
-impl GlobalStorage {
-    pub fn new() -> Self {
-        GlobalStorage
-    }
-}
-
-impl ModelStorage for GlobalStorage {
-    fn save(&self, uuid: &str, artifacts: &[u8]) -> rsod_core::Result<()> {
-        let model = Model::new(uuid.to_string(), artifacts.to_vec());
-        model.write()
-    }
-
-    fn load(&self, uuid: &str) -> rsod_core::Result<Option<Vec<u8>>> {
-        let mut model = Model::new(uuid.to_string(), vec![]);
-        model.read()?;
-        if model.artifacts.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(model.artifacts))
-        }
-    }
-
-    fn delete(&self, uuid: &str) -> rsod_core::Result<()> {
-        crate::init_db()?;
-        let backend = get_backend();
-        match backend {
-            DbBackend::Sqlite(mutex) => {
-                let db = mutex
-                    .lock()
-                    .map_err(|_| RsodError::Storage("Failed to lock SQLite database".into()))?;
-                db.execute("DELETE FROM models WHERE uuid = ?1", [uuid])
-                    .map_err(|e| RsodError::Storage(format!("SQLite delete failed: {}", e)))?;
+        let result = (|| {
+            let connection = match &mut db {
+                Some(db) => db,
+                None => db.insert(Database::connect(config.as_ref())?),
+            };
+            retry_at = Instant::now();
+            if Instant::now() >= job.deadline {
+                return Err(RsodError::external(
+                    ErrorKind::Timeout,
+                    "database connection",
+                    mpsc::RecvTimeoutError::Timeout,
+                ));
             }
-            DbBackend::Postgres(mutex) => {
-                let mut client = mutex
-                    .lock()
-                    .map_err(|_| RsodError::Storage("Failed to lock PostgreSQL client".into()))?;
-                client
-                    .execute("DELETE FROM models WHERE uuid = $1", &[&uuid])
-                    .map_err(|e| RsodError::Storage(format!("PostgreSQL delete failed: {}", e)))?;
+            connection.run(&job.key, job.op)
+        })();
+        // A statement error such as a lock timeout leaves the session usable.
+        if result.is_err() && config.is_some() && db.as_ref().is_none_or(Database::is_closed) {
+            retry_at = Instant::now() + TIMEOUT;
+            db = None;
+        }
+        let _ = job.reply.send(result);
+    }
+}
+
+pub struct Storage {
+    namespace: String,
+    config: Option<Config>,
+    pool: Mutex<Option<mpsc::SyncSender<Job>>>,
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage")
+            .field("durable", &self.is_durable())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Storage {
+    /// No network or database access until the first operation.
+    pub fn new(namespace: String, config: Option<Config>) -> Self {
+        Self {
+            namespace,
+            config,
+            pool: Mutex::new(None),
+        }
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    pub fn is_durable(&self) -> bool {
+        self.config.is_some()
+    }
+
+    fn start_pool(&self) -> Result<mpsc::SyncSender<Job>> {
+        let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
+        let queue = Arc::new(Mutex::new(rx));
+        // One private SQLite connection, or two independent PostgreSQL sessions.
+        for _ in 0..if self.is_durable() { 2 } else { 1 } {
+            let queue = queue.clone();
+            let config = self.config.clone();
+            std::thread::Builder::new()
+                .name("alert4ml-db".into())
+                .spawn(move || worker(queue, config))
+                .classify(ErrorKind::Storage, "start database worker")?;
+        }
+        Ok(tx)
+    }
+
+    fn execute(&self, key: &str, op: Operation) -> Result<Output> {
+        let (reply, result) = mpsc::channel();
+        let job = Job {
+            key: format!("v2:{}:{}:{key}", self.namespace.len(), self.namespace),
+            op,
+            deadline: Instant::now() + TIMEOUT,
+            reply,
+        };
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .map_err(|_| RsodError::Storage("database pool unavailable".into()))?;
+            let sender = match &mut *pool {
+                Some(sender) => sender,
+                None => pool.insert(self.start_pool()?),
+            };
+            match sender.try_send(job) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    return Err(RsodError::Storage("database queue full".into()))
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    *pool = None;
+                    return Err(RsodError::Storage("database workers stopped".into()));
+                }
             }
         }
-        Ok(())
+        result.recv_timeout(TIMEOUT).map_err(|e| {
+            let kind = match e {
+                mpsc::RecvTimeoutError::Timeout => ErrorKind::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => ErrorKind::Storage,
+            };
+            RsodError::external(kind, "wait for database worker", e)
+        })?
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.execute("", Operation::Check).map(drop)
+    }
+
+    /// Filter in SQL before bringing a persisted cache entry into memory.
+    pub fn load_bounded(&self, key: &str, limit: usize) -> Result<Output> {
+        self.execute(key, Operation::Load(limit.min(i64::MAX as usize)))
+    }
+
+    pub fn save_owned(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        self.execute(key, Operation::Save(bytes)).map(drop)
+    }
+}
+
+impl ModelStorage for Storage {
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    fn save(&self, uuid: &str, artifacts: &[u8]) -> Result<()> {
+        self.save_owned(uuid, artifacts.to_vec())
+    }
+    fn load(&self, uuid: &str) -> Result<Output> {
+        self.load_bounded(uuid, usize::MAX)
+    }
+    fn delete(&self, uuid: &str) -> Result<()> {
+        self.execute(uuid, Operation::Delete).map(drop)
     }
 }
 
@@ -182,39 +180,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_works() {
-        crate::init_db_with_config(true, "").unwrap();
-
-        let _model = Model::new("test".to_string(), vec![1, 2, 3]);
-        _model.write().unwrap();
-        let mut model = Model::new("test".to_string(), vec![]);
-        model.read().unwrap();
-        assert_eq!(model.uuid, "test");
-        assert_eq!(model.artifacts, vec![1, 2, 3]);
+    fn private_trial_databases_and_bounded_reads() {
+        let a = Storage::new("same".into(), None);
+        let b = Storage::new("same".into(), None);
+        a.save("key", &[1, 2, 3]).unwrap();
+        assert_eq!(b.load("key").unwrap(), None);
+        b.save("key", &[4]).unwrap();
+        assert_eq!(a.load_bounded("key", 2).unwrap(), None);
+        assert_eq!(a.load_bounded("key", 3).unwrap(), Some(vec![1, 2, 3]));
+        a.delete("key").unwrap();
+        assert!(!a.exists("key").unwrap());
+        assert_eq!(b.load("key").unwrap(), Some(vec![4]));
     }
 
     #[test]
-    fn test_global_storage_trait() {
-        crate::init_db_with_config(true, "").unwrap();
-        let storage = GlobalStorage::new();
+    fn trial_database_reclaims_old_records_at_capacity() {
+        let db = Storage::new("limited".into(), None);
+        for i in 0..10 {
+            db.save_owned(&i.to_string(), vec![i; 1024 * 1024]).unwrap();
+        }
+        assert!(!db.exists("0").unwrap());
+        assert_eq!(db.load("9").unwrap().unwrap().len(), 1024 * 1024);
+    }
 
-        // save
-        storage.save("trait-test", &[10, 20, 30]).unwrap();
+    #[test]
+    fn saturated_queue_fails_without_waiting_for_a_connection() {
+        let db = Storage::new("test".into(), None);
+        let (tx, _rx) = mpsc::sync_channel(0);
+        *db.pool.lock().unwrap() = Some(tx);
+        assert!(matches!(db.check(), Err(RsodError::Storage(message)) if message.contains("full")));
+    }
 
-        // exists
-        assert!(storage.exists("trait-test").unwrap());
-        assert!(!storage.exists("non-existent").unwrap());
+    #[test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    fn postgres_locked_writer_does_not_block_other_reads() {
+        let mut config = std::env::var("RSOD_TEST_PG_A")
+            .unwrap()
+            .parse::<Config>()
+            .unwrap();
+        let mut admin = config.connect(postgres::NoTls).unwrap();
+        let name = format!("alert4ml-lock-test-{}", std::process::id());
+        config.application_name(&name);
+        let store = Storage::new("locks".into(), Some(config));
+        store.save("row", &[1]).unwrap();
+        let mut tx = admin.transaction().unwrap();
+        tx.query_one(
+            "SELECT uuid FROM models WHERE uuid=$1 FOR UPDATE",
+            &[&"v2:5:locks:row"],
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            let write = s.spawn(|| store.save("row", &[2]));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // pg_stat_activity snapshots are otherwise reused within the transaction.
+                tx.simple_query("SELECT pg_stat_clear_snapshot()").unwrap();
+                let blocked: bool = tx.query_one(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock')",
+                    &[&name],
+                ).unwrap().get(0);
+                if blocked {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "write never waited for the row lock"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(store.load("row").unwrap(), Some(vec![1]));
+            assert!(!write.is_finished());
+            let err = write.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Storage);
+        });
+        tx.rollback().unwrap();
+        store.save("row", &[3]).unwrap();
+        assert_eq!(store.load("row").unwrap(), Some(vec![3]));
+        store.delete("row").unwrap();
+    }
 
-        // load
-        let artifacts = storage.load("trait-test").unwrap();
-        assert_eq!(artifacts, Some(vec![10, 20, 30]));
-
-        // load non-existent
-        let none = storage.load("non-existent").unwrap();
-        assert!(none.is_none());
-
-        // delete
-        storage.delete("trait-test").unwrap();
-        assert!(!storage.exists("trait-test").unwrap());
+    #[test]
+    #[ignore = "requires two disposable PostgreSQL databases"]
+    fn postgres_isolation_reconnect_and_concurrent_access() {
+        let config = |name| std::env::var(name).unwrap().parse::<Config>().unwrap();
+        let a = Storage::new("org1:ds".into(), Some(config("RSOD_TEST_PG_A")));
+        let b = Storage::new("org2:ds".into(), Some(config("RSOD_TEST_PG_A")));
+        let other = Storage::new("org1:ds".into(), Some(config("RSOD_TEST_PG_B")));
+        std::thread::scope(|s| {
+            for (store, byte) in [(&a, 1), (&b, 2), (&other, 3)] {
+                s.spawn(move || store.save("same", &[byte]).unwrap());
+                s.spawn(move || store.check().unwrap());
+            }
+        });
+        drop(a);
+        let reopened = Storage::new("org1:ds".into(), Some(config("RSOD_TEST_PG_A")));
+        assert_eq!(reopened.load("same").unwrap(), Some(vec![1]));
+        assert_eq!(other.load("same").unwrap(), Some(vec![3]));
+        assert_eq!(b.load_bounded("same", 0).unwrap(), None);
+        reopened.delete("same").unwrap();
+        assert_eq!(b.load("same").unwrap(), Some(vec![2]));
+        b.delete("same").unwrap();
+        other.delete("same").unwrap();
     }
 }

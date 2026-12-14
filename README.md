@@ -60,6 +60,8 @@ cd grafana-alert4ml-datasource
 make
 ```
 
+See the [optimization tracker](docs/optimization-tracker.md) for known issues and verification steps. The [Rust error handling guide](docs/rust-error-handling.md) covers error types, Grafana status codes and migration examples.
+
 ## Demo
 
 ![forcast](https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/blob/main/src/img/forcast.png)

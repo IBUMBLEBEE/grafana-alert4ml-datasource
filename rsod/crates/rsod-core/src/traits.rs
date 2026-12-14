@@ -18,7 +18,10 @@ pub trait ModelSerializable {
 ///
 /// Abstracts over different backends (SQLite, PostgreSQL, etc.)
 /// so that detectors and the FFI layer do not depend on concrete storage.
-pub trait ModelStorage: Send + Sync {
+pub trait ModelStorage: Send + Sync + std::fmt::Debug {
+    /// Stable, non-secret scope for in-process model caches.
+    fn namespace(&self) -> &str;
+
     /// Persist a model's serialized artifacts by its unique identifier.
     fn save(&self, uuid: &str, artifacts: &[u8]) -> Result<()>;
 

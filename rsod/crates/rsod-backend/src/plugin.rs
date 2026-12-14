@@ -1,16 +1,17 @@
 //! The plugin service: query data + health check handlers.
 //!
-//! The service is stateless — all per-datasource configuration arrives with
-//! each request via the plugin context (mirroring the former Go backend).
+//! A bounded registry shares storage only between matching datasource revisions.
 
 use std::convert::Infallible;
 
+use crate::error::QueryError;
 use futures_util::stream::FuturesOrdered;
 use grafana_plugin_sdk::{backend, prelude::*};
-use thiserror::Error;
+use rsod_core::RsodError;
 
-use crate::client::GrafanaClient;
 use crate::config::{PluginSettings, SecretPluginSettings};
+use crate::instances::Registry;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, GrafanaPlugin)]
 #[grafana_plugin(
@@ -18,34 +19,15 @@ use crate::config::{PluginSettings, SecretPluginSettings};
     json_data = "PluginSettings",
     secure_json_data = "SecretPluginSettings"
 )]
-pub struct PluginService;
+pub struct PluginService {
+    instances: Arc<Registry>,
+}
 
 impl PluginService {
     pub fn new() -> Self {
-        Self
-    }
-}
-
-/// An error that may occur during a query.
-///
-/// Stores the `ref_id` so Grafana can line it up with the failing query.
-#[derive(Debug, Error)]
-pub enum QueryError {
-    #[error("missing datasource instance settings for query {ref_id}")]
-    MissingInstanceSettings { ref_id: String },
-    #[error("query {ref_id} failed: {message}")]
-    Internal { ref_id: String, message: String },
-}
-
-impl backend::DataQueryError for QueryError {
-    fn ref_id(self) -> String {
-        match self {
-            Self::MissingInstanceSettings { ref_id } | Self::Internal { ref_id, .. } => ref_id,
+        Self {
+            instances: Arc::default(),
         }
-    }
-
-    fn status(&self) -> backend::DataQueryStatus {
-        backend::DataQueryStatus::Internal
     }
 }
 
@@ -59,44 +41,35 @@ impl backend::DataService for PluginService {
         &self,
         request: backend::QueryDataRequest<Self::Query, Self>,
     ) -> Self::Stream {
+        let org = request.plugin_context.org_id;
+        let instances = self.instances.clone();
         let instance_settings = request.plugin_context.instance_settings;
         Box::pin(
             request
                 .queries
                 .into_iter()
                 .map(move |query: backend::DataQuery<Self::Query>| {
+                    let instances = instances.clone();
                     let instance_settings = instance_settings.clone();
                     let ref_id = query.ref_id.clone();
                     async move {
                         let settings = instance_settings.as_ref().ok_or_else(|| {
-                            QueryError::MissingInstanceSettings {
-                                ref_id: ref_id.clone(),
-                            }
+                            QueryError::new(
+                                ref_id.clone(),
+                                RsodError::Validation("Missing datasource instance settings"),
+                            )
                         })?;
                         tracing::debug!(
                             ref_id = %ref_id,
-                            url = %settings.json_data.url,
                             trial_mode = settings.json_data.trial_mode,
                             "query received datasource settings"
                         );
-                        // `json_data.url` (Go: `json.Unmarshal(JSONData, ...)`) —
-                        // NOT the SDK struct's top-level `url` (the datasource's
-                        // legacy url field, which the ConfigEditor never sets).
-                        let client = GrafanaClient::new(
-                            settings.json_data.url.clone(),
-                            settings.decrypted_secure_json_data.api_token.clone(),
-                        );
-                        crate::pipeline::process_query(
-                            &client,
-                            query,
-                            &settings.json_data,
-                            &settings.decrypted_secure_json_data,
-                        )
-                        .await
-                        .map_err(|message| QueryError::Internal {
-                            ref_id,
-                            message: message.to_string(),
-                        })
+                        let client = instances
+                            .client(org, settings)
+                            .map_err(|e| QueryError::new(ref_id.clone(), e))?;
+                        crate::pipeline::process_query(&client, query)
+                            .await
+                            .map_err(|source| QueryError::new(ref_id, source))
                     }
                 })
                 .collect::<FuturesOrdered<_>>(),
@@ -114,11 +87,22 @@ impl backend::DiagnosticsService for PluginService {
     ) -> Result<backend::CheckHealthResponse, Self::CheckHealthError> {
         let response = match request.plugin_context.instance_settings {
             Some(settings) => {
-                crate::health::run(&settings.json_data, &settings.decrypted_secure_json_data).await
+                match self
+                    .instances
+                    .client(request.plugin_context.org_id, &settings)
+                {
+                    Ok(client) => crate::health::run(&client).await,
+                    Err(e) => Err(e),
+                }
             }
-            None => backend::CheckHealthResponse::error("Unable to load settings".to_string()),
+            None => Err(RsodError::Validation("Unable to load settings")),
         };
-        Ok(response)
+        Ok(match response {
+            Ok(message) => backend::CheckHealthResponse::ok(message.to_owned()),
+            Err(error) => {
+                backend::CheckHealthResponse::error(crate::error::public_error(&error).to_string())
+            }
+        })
     }
 
     type CollectMetricsError = Infallible;

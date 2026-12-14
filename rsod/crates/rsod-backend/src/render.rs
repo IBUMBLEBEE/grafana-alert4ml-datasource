@@ -371,19 +371,20 @@ pub fn render_alert_signal(
     series_name: &str,
 ) -> rsod_core::Result<Frame> {
     if det.timestamps.len() != det.anomalies.len() {
-        return Err(format!(
+        return Err(rsod_core::RsodError::Detection(format!(
             "alert signal length mismatch: {} timestamps, {} anomaly flags",
             det.timestamps.len(),
             det.anomalies.len()
-        )
-        .into());
+        )));
     }
     if det
         .validity
         .as_ref()
         .is_some_and(|validity| validity.len() != det.timestamps.len())
     {
-        return Err("alert signal validity length mismatch".to_string().into());
+        return Err(rsod_core::RsodError::Detection(
+            "alert signal validity length mismatch".into(),
+        ));
     }
 
     let times: Vec<DateTime<Utc>> = det
@@ -448,9 +449,9 @@ fn render_clustering(
         || det.scores.as_ref().is_some_and(|v| v.len() != n)
         || det.validity.as_ref().is_some_and(|v| v.len() != n)
     {
-        return Err("clustering result vectors are not aligned"
-            .to_string()
-            .into());
+        return Err(rsod_core::RsodError::Detection(
+            "clustering result vectors are not aligned".into(),
+        ));
     }
     let times: Vec<DateTime<Utc>> = det
         .timestamps

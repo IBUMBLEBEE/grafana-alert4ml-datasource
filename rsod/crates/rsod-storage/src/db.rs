@@ -1,41 +1,127 @@
-use postgres::{Client as PgClient, NoTls};
-use rusqlite::Connection as SqliteConnection;
-use std::sync::{Mutex, OnceLock};
+use postgres::{Client, Config, NoTls};
+use rsod_core::{ErrorKind, ExternalResultExt, Result};
+use rusqlite::{Connection, OptionalExtension};
+use std::time::Duration;
 
-#[allow(missing_debug_implementations)]
-pub enum DbBackend {
-    Sqlite(Mutex<SqliteConnection>),
-    Postgres(Mutex<PgClient>),
+pub(crate) enum Operation {
+    Check,
+    Load(usize),
+    Save(Vec<u8>),
+    Delete,
 }
 
-static DB_BACKEND: OnceLock<DbBackend> = OnceLock::new();
+pub(crate) type Output = Option<Vec<u8>>;
 
-pub fn get_backend() -> &'static DbBackend {
-    DB_BACKEND
-        .get()
-        .expect("Database not initialized. Call init_db() first.")
+pub(crate) enum Database {
+    Sqlite(Connection),
+    Postgres(Client),
 }
 
-pub fn init_sqlite() -> rsod_core::Result<&'static DbBackend> {
-    if let Some(backend) = DB_BACKEND.get() {
-        return Ok(backend);
+impl Database {
+    pub fn is_closed(&self) -> bool {
+        matches!(self, Self::Postgres(client) if client.is_closed())
     }
 
-    let conn = SqliteConnection::open("file::memory:?cache=shared")
-        .map_err(|e| format!("Failed to open shared memory database: {}", e))?;
-    let _ = DB_BACKEND.set(DbBackend::Sqlite(Mutex::new(conn)));
-
-    Ok(DB_BACKEND.get().expect("DB_BACKEND must be initialized"))
-}
-
-pub fn init_postgres(dsn: &str) -> rsod_core::Result<&'static DbBackend> {
-    if let Some(backend) = DB_BACKEND.get() {
-        return Ok(backend);
+    pub fn connect(config: Option<&Config>) -> Result<Self> {
+        let Some(config) = config else {
+            let db =
+                Connection::open_in_memory().classify(ErrorKind::Storage, "open trial database")?;
+            db.execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA max_page_count=2048;
+                 CREATE TABLE models (uuid TEXT PRIMARY KEY, artifacts BLOB NOT NULL);",
+            )
+            .classify(ErrorKind::Storage, "initialize trial database")?;
+            return Ok(Self::Sqlite(db));
+        };
+        let mut db = config
+            .clone()
+            .connect_timeout(Duration::from_secs(3))
+            .options("-c statement_timeout=4000 -c lock_timeout=2000")
+            .connect(NoTls)
+            .classify(ErrorKind::Storage, "connect to PostgreSQL")?;
+        // Concurrent first connections can otherwise race in pg_type even with
+        // CREATE TABLE IF NOT EXISTS. Release the lock at transaction end.
+        db.batch_execute(
+            "BEGIN;
+             SELECT pg_advisory_xact_lock(7321485180701);
+             CREATE TABLE IF NOT EXISTS models (
+                 uuid TEXT PRIMARY KEY, artifacts BYTEA NOT NULL,
+                 created_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT),
+                 updated_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT)
+             );
+             COMMIT;",
+        )
+        .classify(ErrorKind::Storage, "initialize PostgreSQL models")?;
+        Ok(Self::Postgres(db))
     }
 
-    let client = PgClient::connect(dsn, NoTls)
-        .map_err(|e| format!("Failed to connect to PostgreSQL: {}", e))?;
-    let _ = DB_BACKEND.set(DbBackend::Postgres(Mutex::new(client)));
-
-    Ok(DB_BACKEND.get().expect("DB_BACKEND must be initialized"))
+    pub fn run(&mut self, key: &str, op: Operation) -> Result<Output> {
+        match self {
+            Self::Sqlite(db) => {
+                match op {
+                    Operation::Check => {}
+                    Operation::Load(limit) => {
+                        return db.query_row(
+                        "SELECT artifacts FROM models WHERE uuid=?1 AND length(artifacts)<=?2",
+                        (key, limit as i64), |row| row.get(0),
+                    ).optional().classify(ErrorKind::Storage, "read trial model");
+                    }
+                    Operation::Save(bytes) => {
+                        // Trial artifacts are disposable. Reclaim the oldest snapshots
+                        // in batches when SQLite reaches its page limit.
+                        loop {
+                            let write = db.execute(
+                                "INSERT OR REPLACE INTO models (uuid, artifacts) VALUES (?1, ?2)",
+                                (key, &bytes),
+                            );
+                            if matches!(&write, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+                                && bytes.len() < 8 * 1024 * 1024
+                                && db.execute(
+                                    "DELETE FROM models WHERE rowid IN (
+                                        SELECT rowid FROM models WHERE uuid != ?1 ORDER BY rowid LIMIT 64
+                                    )", [key],
+                                ).classify(ErrorKind::Storage, "evict trial snapshots")? > 0 {
+                                continue;
+                            }
+                            write.classify(ErrorKind::Storage, "write trial model")?;
+                            break;
+                        }
+                    }
+                    Operation::Delete => {
+                        db.execute("DELETE FROM models WHERE uuid=?1", [key])
+                            .classify(ErrorKind::Storage, "delete trial model")?;
+                    }
+                }
+            }
+            Self::Postgres(db) => match op {
+                Operation::Check => {
+                    db.simple_query("SELECT 1")
+                        .classify(ErrorKind::Storage, "ping PostgreSQL")?;
+                }
+                Operation::Load(limit) => {
+                    return db.query_opt(
+                        "SELECT artifacts FROM models WHERE uuid=$1 AND octet_length(artifacts)<=$2::bigint",
+                        &[&key, &(limit as i64)],
+                    ).classify(ErrorKind::Storage, "read PostgreSQL model")?
+                        .map(|row| row.try_get(0)).transpose()
+                        .classify(ErrorKind::Storage, "decode PostgreSQL model");
+                }
+                Operation::Save(bytes) => {
+                    db.execute(
+                        "INSERT INTO models (uuid, artifacts) VALUES ($1, $2)
+                         ON CONFLICT (uuid) DO UPDATE SET artifacts=EXCLUDED.artifacts,
+                         updated_at=EXTRACT(EPOCH FROM NOW())::BIGINT",
+                        &[&key, &bytes],
+                    )
+                    .classify(ErrorKind::Storage, "write PostgreSQL model")?;
+                }
+                Operation::Delete => {
+                    db.execute("DELETE FROM models WHERE uuid=$1", &[&key])
+                        .classify(ErrorKind::Storage, "delete PostgreSQL model")?;
+                }
+            },
+        }
+        Ok(None)
+    }
 }

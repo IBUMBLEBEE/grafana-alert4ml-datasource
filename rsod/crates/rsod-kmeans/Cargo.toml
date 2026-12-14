@@ -7,11 +7,13 @@ description = "Fixed-resolution K-means ensemble anomaly detection"
 
 [dependencies]
 rsod-core.workspace = true
-rsod-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 inventory.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
+rsod-storage.workspace = true
 
 [lints]
 workspace = true

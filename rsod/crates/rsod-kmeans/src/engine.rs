@@ -1,6 +1,6 @@
 use rsod_core::{
     DetectOutput, DetectRequest, DetectionDiagnostics, DetectionMethod, DetectionReadiness,
-    DetectionResult, Detector, InputKind, QueryKind, RsodError,
+    DetectionResult, Detector, ErrorKind, ExternalResultExt, InputKind, QueryKind, RsodError,
 };
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +16,13 @@ const MODEL_VERSION: u32 = 1;
 const DEFAULT_DETECT_INTERVAL_MS: i64 = 60_000;
 const MIN_TRAIN_COVERAGE: f64 = 0.90;
 const PROCESS_MODEL_CACHE_CAPACITY: usize = 1024;
+// Fixed-size KmeansModel values have no indirect allocations. Bound the total
+// retained snapshot payload at 16 MiB without locking other in-flight slots.
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
+
+fn cacheable(ensemble: &KmeansEnsemble) -> bool {
+    size_of::<KmeansEnsemble>() + size_of_val(ensemble.models.as_slice()) <= MAX_SNAPSHOT_BYTES
+}
 
 type ModelSlot = Arc<Mutex<Option<KmeansEnsemble>>>;
 
@@ -30,11 +37,11 @@ fn model_cache() -> &'static Mutex<ProcessModelCache> {
     CACHE.get_or_init(|| Mutex::new(ProcessModelCache::default()))
 }
 
-fn model_slot(uuid: &str, anchor: i64) -> Option<ModelSlot> {
+fn model_slot(scope: &str, uuid: &str, anchor: i64) -> Option<ModelSlot> {
     if uuid.is_empty() {
         return None;
     }
-    let key = format!("{uuid}:{anchor}");
+    let key = format!("{}:{scope}:{uuid}:{anchor}", scope.len());
     let mut cache = model_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = cache.slots.get(&key).cloned() {
         if let Some(position) = cache.order.iter().position(|entry| entry == &key) {
@@ -62,7 +69,7 @@ fn model_slot(uuid: &str, anchor: i64) -> Option<ModelSlot> {
             cache.order.push_back(candidate);
         }
         if !removed {
-            break;
+            return None;
         }
     }
     let slot = Arc::new(Mutex::new(None));
@@ -97,9 +104,10 @@ pub fn parse_kmeans_hyper_params(value: &Value) -> rsod_core::Result<KmeansOptio
     let options = if value.is_null() {
         KmeansOptions::default()
     } else {
-        serde_json::from_value(value.clone()).map_err(|e| {
-            RsodError::InvalidConfig(format!("failed to parse K-means hyper params: {e}"))
-        })?
+        serde_json::from_value(value.clone()).classify(
+            ErrorKind::InvalidConfig,
+            "failed to parse K-means hyper params",
+        )?
     };
     options.validate()?;
     Ok(options)
@@ -210,29 +218,31 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(RsodError::Cancelled);
         }
-        let ensemble = load_ensemble(&req.uuid, anchor)
+        let storage = req.storage.filter(|_| options.persist_model);
+        if let Some(saved) = storage
+            .and_then(|db| load_ensemble(db, &req.uuid, anchor))
             .filter(|saved| persisted_matches(saved, req.interval_ms, anchor))
-            .map(Ok)
-            .unwrap_or_else(|| {
-                #[cfg(test)]
-                record_training(&req.uuid, anchor);
-                train_ensemble(
-                    req.history.timestamps,
-                    req.history.values,
-                    req.interval_ms,
-                    anchor,
-                    options,
-                    cancelled,
-                )
-            })?;
+        {
+            return Ok(saved);
+        }
+        #[cfg(test)]
+        record_training(&req.uuid, anchor);
+        let ensemble = train_ensemble(
+            req.history.timestamps,
+            req.history.values,
+            req.interval_ms,
+            anchor,
+            options,
+            cancelled,
+        )?;
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(RsodError::Cancelled);
         }
-        if options.persist_model && !ensemble.models.is_empty() {
+        if let Some(db) = storage.filter(|_| !ensemble.models.is_empty()) {
             // Storage outages degrade to the bounded in-process snapshot; a
             // fully trained model remains usable for this process and no
             // partial durable blob is published.
-            let _ = save_ensemble(&req.uuid, anchor, &ensemble);
+            let _ = save_ensemble(db, &req.uuid, anchor, &ensemble);
         }
         Ok(ensemble)
     };
@@ -241,7 +251,8 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
     // its lock across load/train/publish makes concurrent identical queries
     // single-flight. The second waiter reuses the complete in-process
     // snapshot even when durable persistence is disabled.
-    let mut ensemble = if let Some(slot) = model_slot(&req.uuid, anchor) {
+    let scope = req.storage.map_or("", |db| db.namespace());
+    let mut ensemble = if let Some(slot) = model_slot(scope, &req.uuid, anchor) {
         let mut snapshot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if req.is_cancelled() {
             return Err(RsodError::Cancelled);
@@ -253,7 +264,7 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             cached.clone()
         } else {
             let trained = train_or_load()?;
-            *snapshot = Some(trained.clone());
+            *snapshot = cacheable(&trained).then(|| trained.clone());
             trained
         }
     } else {
@@ -386,6 +397,38 @@ mod tests {
     use rsod_core::{Detector, TimeSeriesInput};
 
     #[test]
+    fn oversized_snapshot_is_not_retained() {
+        let mut ensemble = KmeansEnsemble {
+            version: 1,
+            interval_ms: 60000,
+            models: Vec::new(),
+        };
+        assert!(cacheable(&ensemble));
+        ensemble.models = vec![
+            KmeansModel {
+                window_start: 0,
+                window_end: 1,
+                centers: [[0.0; 6]; 2],
+                min_distance: 0.0,
+                max_distance: 1.0,
+            };
+            MAX_SNAPSHOT_BYTES / size_of::<KmeansModel>() + 1
+        ];
+        assert!(!cacheable(&ensemble));
+    }
+
+    #[test]
+    fn model_cache_is_scoped_even_when_training_keys_match() {
+        let a = super::model_slot("org-a", "cpu", 1).unwrap();
+        let b = super::model_slot("org-b", "cpu", 1).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        assert!(std::sync::Arc::ptr_eq(
+            &a,
+            &super::model_slot("org-a", "cpu", 1).unwrap()
+        ));
+    }
+
+    #[test]
     fn defaults_require_a_fixed_detect_interval_and_return_clustering() {
         let options = parse_kmeans_hyper_params(&serde_json::Value::Null).unwrap();
         assert_eq!(options.max_models, 18);
@@ -413,6 +456,7 @@ mod tests {
             "persistModel": false
         });
         let req = DetectRequest {
+            storage: None,
             current: TimeSeriesInput::new(&current_ts, &current_values),
             history: TimeSeriesInput::new(&history_ts, &history_values),
             hyper_params: params,
@@ -447,6 +491,7 @@ mod tests {
                 .map(|i| 1_000.0 + ((i as f64) / 15.0).sin())
                 .collect();
             let req = DetectRequest {
+                storage: None,
                 current: TimeSeriesInput::new(&current_ts, &current_values),
                 history: TimeSeriesInput::new(&history_ts, &history_values),
                 hyper_params: serde_json::json!({
@@ -486,6 +531,7 @@ mod tests {
                 .collect();
             current_values[10] += 1_000.0;
             let req = DetectRequest {
+                storage: None,
                 current: TimeSeriesInput::new(&current_ts, &current_values),
                 history: TimeSeriesInput::new(&history_ts, &history_values),
                 hyper_params: serde_json::json!({ "persistModel": false }),
@@ -517,6 +563,7 @@ mod tests {
         let current_ts: Vec<f64> = (400..420).map(|i| i as f64 * step).collect();
         let current_values: Vec<f64> = (400..420).map(|i| ((i as f64) / 15.0).sin()).collect();
         let req = DetectRequest {
+            storage: None,
             current: TimeSeriesInput::new(&current_ts, &current_values),
             history: TimeSeriesInput::new(&history_ts, &history_values),
             hyper_params: serde_json::json!({
@@ -548,6 +595,7 @@ mod tests {
         let current_ts: Vec<f64> = (0..20).map(|i| i as f64 * 60.0).collect();
         let current_values: Vec<f64> = (0..20).map(|i| i as f64).collect();
         let req = DetectRequest {
+            storage: None,
             current: TimeSeriesInput::new(&current_ts, &current_values),
             history: TimeSeriesInput::new(&[], &[]),
             hyper_params: serde_json::json!({
@@ -643,6 +691,7 @@ mod tests {
         let replay = || {
             KmeansEngine
                 .detect(&DetectRequest {
+                    storage: None,
                     current: TimeSeriesInput::new(current_ts, current_values),
                     history: TimeSeriesInput::new(&history_ts, &history_values),
                     hyper_params: params.clone(),
@@ -696,6 +745,7 @@ mod tests {
                 let current_values: Vec<f64> =
                     (400..420).map(|i| ((i as f64) / 15.0).sin()).collect();
                 let req = DetectRequest {
+                    storage: None,
                     current: TimeSeriesInput::new(&current_ts, &current_values),
                     history: TimeSeriesInput::new(&history_ts, &history_values),
                     hyper_params: serde_json::json!({

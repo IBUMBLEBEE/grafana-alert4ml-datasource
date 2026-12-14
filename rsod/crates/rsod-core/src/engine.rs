@@ -36,6 +36,8 @@ pub enum QueryKind {
 /// Data + parameters handed to an engine for one series evaluation.
 #[derive(Debug)]
 pub struct DetectRequest<'a> {
+    /// Storage belongs to this datasource. None disables persistent model I/O.
+    pub storage: Option<&'a dyn crate::ModelStorage>,
     /// Evaluation-window series (epoch seconds).
     pub current: TimeSeriesInput<'a>,
     /// History/training series (epoch seconds); empty for [`InputKind::WholeFrame`].

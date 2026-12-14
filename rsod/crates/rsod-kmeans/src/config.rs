@@ -38,33 +38,33 @@ impl Default for KmeansOptions {
 impl KmeansOptions {
     pub fn validate(&self) -> rsod_core::Result<()> {
         if self.train_window_secs <= 0 || self.retrain_every_secs <= 0 {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "trainWindowSecs and retrainEverySecs must be > 0".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "trainWindowSecs and retrainEverySecs must be > 0",
             ));
         }
         if self.max_models == 0 || self.min_models_for_alert == 0 {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "maxModels and minModelsForAlert must be > 0".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "maxModels and minModelsForAlert must be > 0",
             ));
         }
         if self.min_models_for_alert > self.max_models {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "minModelsForAlert must be <= maxModels".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "minModelsForAlert must be <= maxModels",
             ));
         }
         if !(0.0..=100.0).contains(&self.anomaly_threshold) {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "anomalyThreshold must be between 0 and 100".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "anomalyThreshold must be between 0 and 100",
             ));
         }
         if self.min_train_vectors < 2 || self.max_train_vectors < self.min_train_vectors {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "training vector limits are inconsistent".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "training vector limits are inconsistent",
             ));
         }
         if self.max_iterations == 0 {
-            return Err(rsod_core::RsodError::InvalidConfig(
-                "maxIterations must be > 0".into(),
+            return Err(rsod_core::RsodError::Validation(
+                "maxIterations must be > 0",
             ));
         }
         Ok(())

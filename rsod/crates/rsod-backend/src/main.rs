@@ -3,14 +3,19 @@
 //! Entry point for the plugin process. Grafana launches the `gpx_alert4ml`
 //! binary, which speaks gRPC via the `grafana-plugin-sdk`.
 
+#[cfg(panic = "abort")]
+compile_error!("rsod-backend requires panic=unwind for per-query panic isolation");
+
 mod client;
 mod config;
 mod contract;
 mod detection_query_plan;
 mod display_aggregation;
+mod error;
 mod frame_ops;
 mod health;
 mod history_cache;
+mod instances;
 mod pipeline;
 mod plugin;
 mod render;

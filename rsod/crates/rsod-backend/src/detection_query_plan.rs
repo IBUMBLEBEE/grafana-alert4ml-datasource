@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
+use rsod_core::RsodError;
 
 pub const DEFAULT_DISPLAY_POINT_BUDGET: i64 = 1500;
 pub const FEATURE_CONTEXT_POINTS: i64 = 8;
@@ -32,10 +33,12 @@ impl DetectionQueryPlan {
         point_budget: i64,
     ) -> rsod_core::Result<Self> {
         if eval_to < eval_from {
-            return Err("evaluation time range is empty".to_string().into());
+            return Err(RsodError::Validation("evaluation time range is empty"));
         }
         if configured_detect_interval_ms < 0 {
-            return Err("configured detect interval must be > 0".to_string().into());
+            return Err(RsodError::Validation(
+                "configured detect interval must be > 0",
+            ));
         }
         let detect_interval_ms = if configured_detect_interval_ms > 0 {
             configured_detect_interval_ms
@@ -45,23 +48,25 @@ impl DetectionQueryPlan {
             requested_display_interval_ms
         };
         if detect_interval_ms <= 0 {
-            return Err("detect interval must be > 0".to_string().into());
+            return Err(RsodError::Validation("detect interval must be > 0"));
         }
         if history_duration_ms <= 0 {
-            return Err("history duration must be > 0".to_string().into());
+            return Err(RsodError::Validation("history duration must be > 0"));
         }
         let aligned_from_ms = ceil_to_grid(eval_from.timestamp_millis(), detect_interval_ms);
         let aligned_to_ms =
             eval_to.timestamp_millis().div_euclid(detect_interval_ms) * detect_interval_ms;
         if aligned_to_ms <= aligned_from_ms {
-            return Err("evaluation range has no complete detection interval"
-                .to_string()
-                .into());
+            return Err(RsodError::Validation(
+                "evaluation range has no complete detection interval",
+            ));
         }
-        let eval_from = DateTime::from_timestamp_millis(aligned_from_ms)
-            .ok_or_else(|| "aligned evaluation start is out of range".to_string())?;
-        let eval_to = DateTime::from_timestamp_millis(aligned_to_ms)
-            .ok_or_else(|| "aligned evaluation end is out of range".to_string())?;
+        let eval_from = DateTime::from_timestamp_millis(aligned_from_ms).ok_or(
+            RsodError::Validation("aligned evaluation start is out of range"),
+        )?;
+        let eval_to = DateTime::from_timestamp_millis(aligned_to_ms).ok_or(
+            RsodError::Validation("aligned evaluation end is out of range"),
+        )?;
         let range_ms = aligned_to_ms - aligned_from_ms;
         let budget = if point_budget > 0 {
             point_budget
@@ -78,10 +83,7 @@ impl DetectionQueryPlan {
             .saturating_add(expected_eval_points)
             .saturating_add(FEATURE_CONTEXT_POINTS);
         if expected_raw_points > MAX_RAW_POINTS_PER_QUERY {
-            return Err(format!(
-                "BudgetExceeded: detection query requires {expected_raw_points} points per series; limit is {MAX_RAW_POINTS_PER_QUERY}. Shorten the range or increase detectIntervalMs"
-            )
-            .into());
+            return Err(RsodError::BudgetExceeded(format!("detection query requires {expected_raw_points} points per series; limit is {MAX_RAW_POINTS_PER_QUERY}. Shorten the range or increase detectIntervalMs")));
         }
         let history_from =
             eval_from - Duration::milliseconds(expected_history_points * detect_interval_ms);

@@ -16,7 +16,7 @@ pub use duration::{parse_duration_ms, parse_periods};
 pub use engine::{
     detector_by_name, iter_detectors, DetectOutput, DetectRequest, Detector, InputKind, QueryKind,
 };
-pub use error::{Result, RsodError};
+pub use error::{ErrorKind, ExternalResultExt, Result, ResultExt, RsodError};
 pub use preprocessing::{check_missing_rate, check_missing_rate_values};
 pub use season::{
     bucket_count, bucket_count_with_slot, coarsen_bucket_slot, downgrade_trend,

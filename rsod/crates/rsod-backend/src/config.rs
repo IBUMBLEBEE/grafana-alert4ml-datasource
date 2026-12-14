@@ -39,22 +39,41 @@ pub struct SecretPluginSettings {
 }
 
 impl PluginSettings {
-    /// Build a PostgreSQL connection DSN, mirroring the Go `PgDSN()`.
-    pub fn pg_dsn(&self, secrets: &SecretPluginSettings) -> String {
+    pub fn pg_config(
+        &self,
+        secrets: &SecretPluginSettings,
+    ) -> rsod_core::Result<Option<postgres::Config>> {
+        use postgres::config::SslMode;
+        use rsod_core::RsodError;
+        if self.trial_mode {
+            return Ok(None);
+        }
+        if self.pg_host.is_empty() || self.pg_database.is_empty() || self.pg_user.is_empty() {
+            return Err(RsodError::Validation(
+                "PostgreSQL configuration is incomplete: host, database and user are required",
+            ));
+        }
         let port = if self.pg_port == 0 {
             5432
         } else {
-            self.pg_port
+            u16::try_from(self.pg_port)
+                .map_err(|_| RsodError::Validation("Invalid PostgreSQL port"))?
         };
-        let ssl_mode = if self.pg_ssl_mode.is_empty() {
-            "disable"
-        } else {
-            &self.pg_ssl_mode
+        let ssl = match self.pg_ssl_mode.as_str() {
+            "" | "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
+            "require" => SslMode::Require,
+            _ => return Err(RsodError::Validation("Unsupported PostgreSQL SSL mode")),
         };
-        format!(
-            "host={} port={} user={} password={} dbname={} sslmode={}",
-            self.pg_host, port, self.pg_user, secrets.pg_password, self.pg_database, ssl_mode
-        )
+        let mut config = postgres::Config::new();
+        config
+            .host(&self.pg_host)
+            .port(port)
+            .user(&self.pg_user)
+            .password(&secrets.pg_password)
+            .dbname(&self.pg_database)
+            .ssl_mode(ssl);
+        Ok(Some(config))
     }
 }
 

@@ -12,6 +12,7 @@ use grafana_plugin_sdk::arrow2::array::{
 use grafana_plugin_sdk::arrow2::datatypes::{DataType, TimeUnit};
 use grafana_plugin_sdk::data::{Field, Frame};
 use grafana_plugin_sdk::prelude::*;
+use rsod_core::{ErrorKind, ExternalResultExt};
 
 pub fn frame_row_count(frame: &Frame) -> usize {
     match frame.fields().first() {
@@ -53,7 +54,10 @@ pub fn field_f64s(field: &Field) -> rsod_core::Result<Vec<Option<f64>>> {
             .map(|v| v.and_then(|s| s.parse::<f64>().ok()))
             .collect());
     }
-    Err(format!("unsupported value field type: {:?}", array.data_type()).into())
+    Err(rsod_core::RsodError::Preprocessing(format!(
+        "unsupported value field type: {:?}",
+        array.data_type()
+    )))
 }
 
 /// Field 0 (time column) as `Vec<Option<i64>>` nanoseconds since epoch.
@@ -217,28 +221,30 @@ fn extract_timeseries_impl(
         return Ok((Vec::new(), Vec::new()));
     }
     if frame.fields().len() < 2 {
-        return Err("frame has insufficient fields".to_string().into());
+        return Err(rsod_core::RsodError::Preprocessing(
+            "frame has insufficient fields".into(),
+        ));
     }
-    let time_field = pick_time_field(frame).ok_or_else(|| "frame has no time field".to_string())?;
+    let time_field = pick_time_field(frame)
+        .ok_or_else(|| rsod_core::RsodError::Preprocessing("frame has no time field".into()))?;
     let value_field = pick_value_field(frame, time_field).ok_or_else(|| {
-        format!(
+        rsod_core::RsodError::Preprocessing(format!(
             "frame has no numeric value field (fields: {:?})",
             frame
                 .fields()
                 .iter()
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
-        )
+        ))
     })?;
     let times = field_time_ns(time_field);
     let values = field_f64s(value_field)?;
     let mut ts = Vec::with_capacity(n);
     let mut vs = Vec::with_capacity(n);
     for i in 0..n {
-        let t = times
-            .get(i)
-            .and_then(|t| *t)
-            .ok_or_else(|| format!("unsupported time field type at row {}", i))?;
+        let t = times.get(i).and_then(|t| *t).ok_or_else(|| {
+            rsod_core::RsodError::Preprocessing(format!("unsupported time field type at row {}", i))
+        })?;
         ts.push(t as f64 / 1e9); // ns → seconds
         vs.push(
             values
@@ -258,10 +264,9 @@ fn extract_timeseries_impl(
                 let previous = *clean_values.last().expect("timestamp/value stay aligned");
                 let same_value = (previous.is_nan() && value.is_nan()) || previous == value;
                 if !same_value {
-                    return Err(format!(
+                    return Err(rsod_core::RsodError::Preprocessing(format!(
                         "duplicate timestamp {timestamp} has conflicting values {previous} and {value}"
-                    )
-                    .into());
+                    )));
                 }
                 continue;
             }
@@ -321,13 +326,12 @@ fn field_from_growable<'a>(
     } else if let Some(arr) = boxed.as_any().downcast_ref::<Utf8Array<i32>>() {
         arr.clone().try_into_field(name)
     } else {
-        return Err(format!(
+        return Err(rsod_core::RsodError::Preprocessing(format!(
             "unsupported field type for rebuild: {:?}",
             boxed.data_type()
-        )
-        .into());
+        )));
     }
-    .map_err(|e| e.to_string())?;
+    .classify(ErrorKind::InvalidData, "rebuild field")?;
     out.labels = field.labels.clone();
     out.config = field.config.clone();
     Ok(out)
@@ -336,12 +340,11 @@ fn field_from_growable<'a>(
 /// Concatenate two fields with matching types (row-wise append).
 pub fn concat_fields(left: &Field, right: &Field) -> rsod_core::Result<Field> {
     if left.values().data_type() != right.values().data_type() {
-        return Err(format!(
+        return Err(rsod_core::RsodError::Preprocessing(format!(
             "cannot concat fields with different types: {:?} vs {:?}",
             left.values().data_type(),
             right.values().data_type()
-        )
-        .into());
+        )));
     }
     let left_arr = left.values();
     let right_arr = right.values();

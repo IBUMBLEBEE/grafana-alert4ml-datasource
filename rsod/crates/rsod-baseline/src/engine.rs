@@ -1,7 +1,10 @@
 //! Dynamics (dynamic-baseline) engine: adapts [`crate::dynamics::dynamics_detect`]
 //! to the pluggable [`Detector`] interface and owns the frontend `hyperParams`.
 
-use rsod_core::{DetectOutput, DetectRequest, DetectionMethod, Detector, InputKind, RsodError};
+use rsod_core::{
+    DetectOutput, DetectRequest, DetectionMethod, Detector, ErrorKind, ExternalResultExt,
+    InputKind, RsodError,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -43,9 +46,10 @@ pub fn parse_dynamics_hyper_params(value: &Value) -> rsod_core::Result<DynamicsH
         #[serde(rename = "transitionMinutes", default)]
         transition_minutes: Option<u32>,
     }
-    let raw: Raw = serde_json::from_value(value.clone()).map_err(|e| {
-        RsodError::InvalidConfig(format!("failed to parse dynamics hyper params: {}", e))
-    })?;
+    let raw: Raw = serde_json::from_value(value.clone()).classify(
+        ErrorKind::InvalidConfig,
+        "failed to parse dynamics hyper params",
+    )?;
     let mut p = DynamicsHyperParams::default();
     if let Some(v) = raw.trend {
         p.trend = v;

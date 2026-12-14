@@ -4,12 +4,12 @@
 
 use rsod_core::{
     derive_uuid, go_f32, go_opt_f32, go_opt_i64, parse_periods, DetectOutput, DetectRequest,
-    DetectionMethod, Detector, InputKind, RsodError,
+    DetectionMethod, Detector, ErrorKind, ExternalResultExt, InputKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{forecast, ForecasterOptions};
+use crate::{forecast_with_storage, ForecasterOptions};
 
 /// Forecast hyper-parameters with Go-side defaults (frontend camelCase wire).
 #[derive(Clone, Debug)]
@@ -90,9 +90,10 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
         #[serde(rename = "logIterations", default)]
         log_iterations: Option<i64>,
     }
-    let raw: Raw = serde_json::from_value(value.clone()).map_err(|e| {
-        RsodError::InvalidConfig(format!("failed to parse forecast hyper params: {}", e))
-    })?;
+    let raw: Raw = serde_json::from_value(value.clone()).classify(
+        ErrorKind::InvalidConfig,
+        "failed to parse forecast hyper params",
+    )?;
     let mut p = ForecastHyperParams::default();
     if let Some(v) = raw.model_name {
         p.model_name = v;
@@ -220,7 +221,7 @@ impl Detector for ForecastEngine {
             log_iterations: fp.log_iterations.map(|v| v as usize),
         };
 
-        let result = forecast(req.current, req.history, &options)?;
+        let result = forecast_with_storage(req.current, req.history, &options, req.storage)?;
         Ok(DetectOutput {
             result,
             method: DetectionMethod::Forecast,

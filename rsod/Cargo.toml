@@ -47,7 +47,8 @@ perpetual = "2.1.0"
 anofox-forecast = "0.7.2"
 
 [profile.release]
-panic = "abort"
+# The backend catches detector panics at the query boundary.
+panic = "unwind"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

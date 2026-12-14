@@ -3,11 +3,9 @@ mod engine;
 use chrono::{DateTime, Datelike, Timelike};
 use perpetual::booster::config::BoosterIO;
 use perpetual::{objective::Objective, Matrix, PerpetualBooster};
-use rsod_core::{DetectionResult, RsodError, TimeSeriesInput};
-use rsod_storage::model::Model;
+use rsod_core::ModelStorage;
+use rsod_core::{DetectionResult, ErrorKind, ExternalResultExt, RsodError, TimeSeriesInput};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Write;
 
 // Re-export shared column constants from rsod-core
 pub use engine::{
@@ -81,57 +79,15 @@ impl Default for ForecasterOptions {
     }
 }
 
-/// Load forecasting model from SQLite database
-fn load_model_from_db(uuid: &str) -> rsod_core::Result<PerpetualBooster> {
-    let mut model = Model::new(uuid.to_string(), vec![]);
-    model
-        .read()
-        .map_err(|e| format!("Failed to read database: {}", e))?;
-
-    if model.artifacts.is_empty() {
-        return Err("Model does not exist".into());
-    }
-
-    // Write byte data to temporary file
-    let temp_path = std::env::temp_dir().join(format!("perpetual_model_{}.json", uuid));
-    let mut file = fs::File::create(&temp_path)
-        .map_err(|e| format!("Failed to create temporary file: {}", e))?;
-    file.write_all(&model.artifacts)
-        .map_err(|e| format!("Failed to write to temporary file: {}", e))?;
-    drop(file);
-
-    // Load model from temporary file
-    let booster = PerpetualBooster::load_booster(temp_path.to_str().unwrap())
-        .map_err(|e| format!("Failed to load model: {}", e))?;
-
-    // Clean up temporary file
-    let _ = fs::remove_file(&temp_path);
-
-    Ok(booster)
-}
-
-/// Save forecasting model to SQLite database
-fn save_model_to_db(uuid: &str, model: &PerpetualBooster) -> rsod_core::Result<()> {
-    // Save to temporary file
-    let temp_path = std::env::temp_dir().join(format!("perpetual_model_{}.json", uuid));
-    model
-        .save_booster(temp_path.to_str().unwrap())
-        .map_err(|e| format!("Failed to save model to temporary file: {}", e))?;
-
-    // Read file content
-    let artifacts =
-        fs::read(&temp_path).map_err(|e| format!("Failed to read temporary file: {}", e))?;
-
-    // Clean up temporary file
-    let _ = fs::remove_file(&temp_path);
-
-    // Save to SQLite database
-    let storage_model = Model::new(uuid.to_string(), artifacts);
-    storage_model
-        .write()
-        .map_err(|e| format!("Failed to write to database: {}", e))?;
-
-    Ok(())
+fn load_model_from_db(
+    storage: &dyn ModelStorage,
+    uuid: &str,
+) -> rsod_core::Result<PerpetualBooster> {
+    let bytes = storage
+        .load(uuid)?
+        .ok_or_else(|| RsodError::ModelNotFound(uuid.to_owned()))?;
+    let json = std::str::from_utf8(&bytes).classify(ErrorKind::Model, "decode forecast model")?;
+    PerpetualBooster::from_json(json).classify(ErrorKind::Model, "load forecast model")
 }
 
 /// Extract time features from timestamp
@@ -455,6 +411,17 @@ pub fn forecast(
     history_data: TimeSeriesInput<'_>,
     options: &ForecasterOptions,
 ) -> rsod_core::Result<DetectionResult> {
+    forecast_with_storage(data, history_data, options, None)
+}
+
+/// Persist only when the caller has explicitly supplied an instance store.
+pub fn forecast_with_storage(
+    data: TimeSeriesInput<'_>,
+    history_data: TimeSeriesInput<'_>,
+    options: &ForecasterOptions,
+    storage: Option<&dyn ModelStorage>,
+) -> rsod_core::Result<DetectionResult> {
+    let storage = storage.filter(|_| !options.uuid.is_empty());
     let n_lags = options.n_lags.unwrap_or(24);
     let std_dev_multiplier = options.std_dev_multiplier.unwrap_or(2.0);
     let allow_negative_bounds = options.allow_negative_bounds.unwrap_or(false);
@@ -472,8 +439,8 @@ pub fn forecast(
     let matrix_history = Matrix::new(&history_features, history_data.len(), history_n_features);
 
     // First try to load model from database
-    if !options.uuid.is_empty() {
-        if let Ok(model) = load_model_from_db(&options.uuid) {
+    if let Some(db) = storage {
+        if let Ok(model) = load_model_from_db(db, &options.uuid) {
             // Residual std must be computed on the training set (history), not on the
             // current evaluation window — using current-data residuals would be data leakage.
             let history_pred = model.predict(&matrix_history, true);
@@ -510,10 +477,13 @@ pub fn forecast(
     // Note: Here we use the full matrix and targets, perpetual library will automatically split based on valid_indices
     model
         .fit(&matrix_history, &history_targets, None, None)
-        .map_err(RsodError::other)?;
+        .classify(ErrorKind::Detection, "fit forecast model")?;
     // After training, save model to database
-    if !options.uuid.is_empty() {
-        save_model_to_db(&options.uuid, &model)?;
+    if let Some(db) = storage {
+        let json = model
+            .json_dump()
+            .classify(ErrorKind::Model, "serialize forecast model")?;
+        db.save(&options.uuid, json.as_bytes())?;
     }
     // Residual std must be computed on the training set (history), not on the
     // current evaluation window — using current-data residuals would be data leakage.
@@ -524,11 +494,10 @@ pub fn forecast(
     // Predict data.len() future values
     // Use the last n_lags points of history_data as the starting point for prediction
     if history_data.len() < n_lags {
-        return Err(format!(
-            "Historical data length ({}) is insufficient for prediction, need at least {} data points",
-            history_data.len(),
-            n_lags
-        ).into());
+        return Err(RsodError::InsufficientData {
+            need: n_lags,
+            got: history_data.len(),
+        });
     }
 
     Ok(compute_anomaly(

@@ -10,7 +10,6 @@ serde.workspace = true
 serde_json.workspace = true
 inventory.workspace = true
 perpetual.workspace = true
-rsod-storage.workspace = true
 chrono.workspace = true
 
 [lints]

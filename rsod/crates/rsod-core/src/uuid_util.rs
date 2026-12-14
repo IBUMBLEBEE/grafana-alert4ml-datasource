@@ -6,14 +6,14 @@
 //! `\u2028`/`\u2029`, lowercase `\u00xx` control escapes, and Go's float32
 //! shortest-round-trip formatting with its `'g'`-style exponent thresholds.
 
+use crate::{ErrorKind, ExternalResultExt};
 use uuid::Uuid;
 
 /// `DeriveUUID(baseUUID, extra)`: Go's `uuid.NewSHA1(base, extraJSON)` — the
 /// *parsed base UUID is the SHA-1 namespace* and only the Go-JSON of `extra`
 /// is hashed as data (not a concatenation under the plugin namespace).
 pub fn derive_uuid(base_uuid: &str, extra_json: &str) -> crate::Result<String> {
-    let base =
-        Uuid::parse_str(base_uuid).map_err(|e| format!("failed to parse base UUID: {}", e))?;
+    let base = Uuid::parse_str(base_uuid).classify(ErrorKind::Internal, "parse model UUID")?;
     Ok(Uuid::new_v5(&base, extra_json.as_bytes()).to_string())
 }
 

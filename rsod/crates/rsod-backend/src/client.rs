@@ -6,17 +6,19 @@
 //! pings `/api/login/ping` for health.
 
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use grafana_plugin_sdk::data::Frame;
+use rsod_core::{ErrorKind, ExternalResultExt, RsodError};
 use serde::Serialize;
 use serde_json::Value;
 
 pub struct GrafanaClient {
+    pub storage: Arc<rsod_storage::Storage>,
     base_url: String,
     api_token: String,
-    http: reqwest::Client,
 }
 
 /// The proxied query body: `{ queries, from, to }`. `intervalMs` is carried
@@ -38,11 +40,7 @@ fn ser_time_rfc3339<S: serde::Serializer>(t: &DateTime<Utc>, s: S) -> Result<S::
     s.serialize_str(&t.to_rfc3339_opts(SecondsFormat::AutoSi, true))
 }
 
-/// `/api/ds/query` response: `{ results: { <refId>: { frames: [...] } } }`.
-/// Upstream per-query errors arrive as `status`/`error` — the Go backend
-/// ignored those, so this port only reads `frames`.
-///
-/// `Serialize` is required for history-cache persistence (Phase 3).
+/// Only validated results may enter the history cache.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct GrafanaQueryDataResponse {
     pub results: HashMap<String, GrafanaDataResponse>,
@@ -53,52 +51,104 @@ pub struct GrafanaDataResponse {
     pub frames: Vec<Frame>,
 }
 
+/// Grafana can return HTTP 200 with errors on individual targets.
+#[derive(serde::Deserialize)]
+struct UpstreamResponse {
+    results: HashMap<String, UpstreamResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct UpstreamResult {
+    status: Option<u16>,
+    error: Option<String>,
+    frames: Option<Vec<Frame>>,
+}
+
+impl UpstreamResponse {
+    fn into_checked(self) -> rsod_core::Result<GrafanaQueryDataResponse> {
+        let mut results = HashMap::with_capacity(self.results.len());
+        for (ref_id, result) in self.results {
+            let status = result.status.filter(|s| *s >= 400);
+            if result
+                .error
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+                || status.is_some()
+            {
+                return Err(RsodError::Upstream {
+                    status,
+                    message: format!("query {ref_id} failed"),
+                });
+            }
+            // An explicit empty list is NoData. A malformed response is an error.
+            let frames = result.frames.ok_or_else(|| RsodError::Upstream {
+                status: None,
+                message: format!("query {ref_id} returned no frames field"),
+            })?;
+            results.insert(ref_id, GrafanaDataResponse { frames });
+        }
+        Ok(GrafanaQueryDataResponse { results })
+    }
+}
+
 impl GrafanaClient {
-    pub fn new(base_url: String, api_token: String) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("failed to build HTTP client");
+    #[cfg(test)]
+    fn new(base_url: String, api_token: String) -> Self {
+        let scope = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, api_token.as_bytes());
+        Self::with_storage(
+            base_url,
+            api_token,
+            Arc::new(rsod_storage::Storage::new(scope.to_string(), None)),
+        )
+    }
+
+    pub fn with_storage(
+        base_url: String,
+        api_token: String,
+        storage: Arc<rsod_storage::Storage>,
+    ) -> Self {
         Self {
             base_url,
             api_token,
-            http,
+            storage,
         }
     }
 
-    /// Fingerprint of datasource URL + token for cache isolation (not for logging).
-    pub fn cache_scope(&self) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        self.base_url.hash(&mut hasher);
-        self.api_token.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
+    // Share the transport only. Authorization always comes from the current request.
+    fn http(&self) -> rsod_core::Result<&'static reqwest::Client> {
+        static HTTP: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()
+        });
+        HTTP.as_ref()
+            .classify(ErrorKind::Internal, "build HTTP client")
     }
 
-    /// Build and parse the endpoint URL up front so misconfigured base URLs
-    /// surface as a clear `invalid URL '...': <reason>` (Go reported the same
-    /// via `url.Parse` / `http.NewRequest`) instead of reqwest's opaque
-    /// "builder error".
+    pub fn cache_scope(&self) -> &str {
+        self.storage.namespace()
+    }
+
+    // Never include the configured URL (which may contain credentials) in errors.
     fn url(&self, path: &str) -> rsod_core::Result<reqwest::Url> {
         let full = format!("{}/{}", self.base_url.trim_end_matches('/'), path);
-        reqwest::Url::parse(&full).map_err(|e| format!("invalid URL '{}': {}", full, e).into())
+        reqwest::Url::parse(&full).classify(ErrorKind::InvalidConfig, "invalid URL for Grafana")
     }
 
-    fn headers(&self) -> reqwest::header::HeaderMap {
+    fn headers(&self) -> rsod_core::Result<reqwest::header::HeaderMap> {
         let mut headers = reqwest::header::HeaderMap::new();
         if !self.api_token.is_empty() {
             headers.insert(
                 reqwest::header::AUTHORIZATION,
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.api_token))
-                    .unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("Bearer")),
+                    .classify(ErrorKind::InvalidConfig, "Invalid API token header")?,
             );
         }
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
         );
-        headers
+        Ok(headers)
     }
 
     /// POST /api/ds/query — proxy the query bodies to the configured datasource.
@@ -107,47 +157,134 @@ impl GrafanaClient {
         body: &ProxyQueryBody,
     ) -> rsod_core::Result<GrafanaQueryDataResponse> {
         let response = self
-            .http
+            .http()?
             .post(self.url("api/ds/query")?)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(format!("received error response: {}", text).into());
-        }
-        response
-            .json::<GrafanaQueryDataResponse>()
+            .map_err(http_error)?;
+        checked_response(response)?
+            .json::<UpstreamResponse>()
             .await
-            .map_err(|e| format!("failed to decode /api/ds/query response: {}", e).into())
+            .map_err(http_error)?
+            .into_checked()
     }
 
     /// GET /api/login/ping — health check against the configured Grafana.
     pub async fn login_ping(&self) -> rsod_core::Result<()> {
         let response = self
-            .http
+            .http()?
             .get(self.url("api/login/ping")?)
-            .headers(self.headers())
+            .headers(self.headers()?)
             .send()
             .await
-            .map_err(|e| format!("login ping failed: {}", e))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "login ping failed: received error response: {}",
-                response.text().await.unwrap_or_default()
-            )
-            .into());
-        }
+            .map_err(http_error)?;
+        checked_response(response)?;
         Ok(())
     }
+}
+
+fn http_error(error: reqwest::Error) -> RsodError {
+    let kind = if error.is_timeout() {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Upstream {
+            status: error.status().map(|s| s.as_u16()),
+        }
+    };
+    RsodError::external(kind, "Grafana HTTP request", error.without_url())
+}
+
+fn checked_response(response: reqwest::Response) -> rsod_core::Result<reqwest::Response> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(RsodError::Upstream {
+            status: Some(status.as_u16()),
+            message: format!("HTTP {status}"),
+        });
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_failure_reaches_grafana_with_context_and_no_response_body() {
+        use crate::error::QueryError;
+        use grafana_plugin_sdk::backend::{DataQueryError, DataQueryStatus};
+        use rsod_core::ResultExt;
+
+        let response: UpstreamResponse = serde_json::from_str(
+            r#"{"results":{"B":{"status":429,"error":"sensitive query text"}}}"#,
+        )
+        .unwrap();
+        let source = response
+            .into_checked()
+            .context("detection history query")
+            .err()
+            .expect("upstream rate limit");
+        let error = QueryError::new("B".into(), source);
+        assert!(matches!(error.status(), DataQueryStatus::TooManyRequests));
+        assert!(error.to_string().contains("detection history query"));
+        assert!(!error.to_string().contains("sensitive"));
+        assert_eq!(error.ref_id(), "B");
+    }
+
+    #[test]
+    fn malformed_token_is_a_configuration_error() {
+        let c = GrafanaClient::new("http://grafana".into(), "bad\nsecret".into());
+        let err = c.headers().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidConfig);
+        assert!(!err.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn shares_http_pool_but_keeps_auth_and_cache_scopes_separate() {
+        use reqwest::header::AUTHORIZATION;
+        let a = GrafanaClient::new("http://grafana".into(), "first".into());
+        let b = GrafanaClient::new("http://grafana".into(), "second".into());
+        assert!(std::ptr::eq(a.http().unwrap(), b.http().unwrap()));
+        assert_eq!(a.headers().unwrap()[AUTHORIZATION], "Bearer first");
+        assert_eq!(b.headers().unwrap()[AUTHORIZATION], "Bearer second");
+        assert_ne!(a.cache_scope(), b.cache_scope());
+    }
+
+    #[test]
+    fn rejects_partial_failure_even_with_empty_frames() {
+        let response: UpstreamResponse = serde_json::from_str(
+            r#"{"results":{"A":{"frames":[]},"B":{"status":200,"error":"timeout","frames":[]}}}"#,
+        )
+        .unwrap();
+        let error = response.into_checked().err().expect("target B failed");
+        assert!(error.to_string().contains("B failed"));
+        assert!(!error.to_string().contains("timeout"));
+        assert_eq!(error.kind(), ErrorKind::Upstream { status: None });
+    }
+
+    #[test]
+    fn reports_failed_status_before_missing_frames() {
+        let response: UpstreamResponse =
+            serde_json::from_str(r#"{"results":{"A":{"status":503}}}"#).unwrap();
+        let error = response.into_checked().err().expect("target A failed");
+        assert_eq!(error.kind(), ErrorKind::Upstream { status: Some(503) });
+    }
+
+    #[test]
+    fn distinguishes_no_data_from_missing_frames() {
+        let response: UpstreamResponse =
+            serde_json::from_str(r#"{"results":{"A":{"status":200,"error":"","frames":[]}}}"#)
+                .unwrap();
+        assert!(response.into_checked().unwrap().results["A"]
+            .frames
+            .is_empty());
+
+        let missing: UpstreamResponse =
+            serde_json::from_str(r#"{"results":{"A":{"status":200}}}"#).unwrap();
+        assert!(missing.into_checked().is_err());
+    }
 
     #[test]
     fn url_joins_base_and_path() {
@@ -164,7 +301,7 @@ mod tests {
         let err = c.url("api/ds/query").unwrap_err();
         assert!(
             err.to_string().contains("invalid URL")
-                && err.to_string().contains("192.168.59.132:3000"),
+                && !err.to_string().contains("192.168.59.132:3000"),
             "unexpected error: {}",
             err
         );
@@ -203,7 +340,10 @@ mod tests {
                 }
             }
         }"#;
-        let rsp: GrafanaQueryDataResponse = serde_json::from_str(json).unwrap();
+        let rsp = serde_json::from_str::<UpstreamResponse>(json)
+            .unwrap()
+            .into_checked()
+            .unwrap();
         let frames = &rsp.results["A"].frames;
         assert_eq!(frames.len(), 1);
         assert!(frames[0].name.is_empty());

@@ -6,9 +6,7 @@
 //! algorithm's options type — swapping a model means adding/registering a new
 //! engine crate without touching this file.
 //!
-//! Error semantics: the Go backend failed the whole request on any error; the
-//! Rust SDK is stream-based, so failures are reported per-query as
-//! `QueryError::Internal` and shown against the failing query in Grafana.
+//! Preserve error kinds and causes until the plugin maps each query to Grafana.
 
 use grafana_plugin_sdk::{backend, data::Frame};
 use serde_json::Value;
@@ -17,29 +15,30 @@ use std::sync::{
     Arc, LazyLock,
 };
 use tokio::sync::Semaphore;
-use tracing::debug;
 
 use crate::client::{GrafanaClient, ProxyQueryBody};
-use crate::config::{PluginSettings, SecretPluginSettings};
 use crate::contract::{Alert4MLQueryJson, HistoryTimeRange, RenderMode};
 use crate::detection_query_plan::DetectionQueryPlan;
 use crate::detection_query_plan::MAX_RAW_POINTS_PER_QUERY;
 use crate::display_aggregation::aggregate_detection_for_display;
-use crate::frame_ops::{extract_timeseries, extract_timeseries_preserve_missing, frame_row_count};
+use crate::frame_ops::{extract_timeseries, extract_timeseries_preserve_missing};
 use crate::history_cache;
 use crate::render::render_detection;
 use crate::tools::{
     build_targets_with_interval, effective_detect_interval_with_default,
     effective_history_time_range, frame_series_key, get_recalculate_time_range,
-    match_history_frame, max_data_points_for_range, split_frames,
+    max_data_points_for_range, series_index, split_frames, SeriesMatch,
 };
 use crate::uuid_util::UniqueKeysUuid;
+use rsod_storage::Storage;
 
 use rsod_core::{
-    derive_uuid, detector_by_name, iter_detectors, DetectOutput, DetectRequest, InputKind,
-    QueryKind, RsodError, TimeSeriesInput,
+    derive_uuid, detector_by_name, iter_detectors, DetectOutput, DetectRequest, ErrorKind,
+    ExternalResultExt, InputKind, QueryKind, ResultExt, RsodError, TimeSeriesInput,
 };
 
+// Forecast and baseline can also train models and access synchronous storage.
+static REGULAR_WORKERS: Semaphore = Semaphore::const_new(2);
 const KMEANS_BLOCKING_WORKERS: usize = 2;
 static KMEANS_WORKER_LIMIT: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(KMEANS_BLOCKING_WORKERS)));
@@ -74,12 +73,9 @@ impl Drop for CancellationGuard {
     }
 }
 
-fn ensure_raw_point_budget(actual_raw_points: usize) -> rsod_core::Result<()> {
+pub(crate) fn ensure_raw_point_budget(actual_raw_points: usize) -> rsod_core::Result<()> {
     if actual_raw_points > MAX_RAW_POINTS_PER_QUERY as usize {
-        return Err(format!(
-            "BudgetExceeded: upstream returned {actual_raw_points} raw points across all series; limit is {MAX_RAW_POINTS_PER_QUERY}. Shorten the range or explicitly increase detectIntervalMs"
-        )
-        .into());
+        return Err(RsodError::BudgetExceeded(format!("upstream returned {actual_raw_points} raw points across all series; limit is {MAX_RAW_POINTS_PER_QUERY}. Shorten the range or explicitly increase detectIntervalMs")));
     }
     Ok(())
 }
@@ -98,7 +94,7 @@ fn ml_call<T>(f: impl FnOnce() -> T) -> rsod_core::Result<T> {
             .map(|s| (*s).to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".to_string());
-        RsodError::Other(format!("algorithm panicked: {}", msg))
+        RsodError::Panic(msg)
     })
 }
 
@@ -146,34 +142,22 @@ fn series_display_name(frame: &Frame, series_label: &str) -> String {
 pub async fn process_query(
     client: &GrafanaClient,
     query: backend::DataQuery<Value>,
-    settings: &PluginSettings,
-    secrets: &SecretPluginSettings,
 ) -> rsod_core::Result<backend::DataResponse> {
     let ref_id = query.ref_id.clone();
 
     let query_json: Alert4MLQueryJson = serde_json::from_value(query.query.clone())
-        .map_err(|e| format!("failed to parse query JSON: {}", e))?;
+        .classify(ErrorKind::InvalidConfig, "Failed to parse query JSON")?;
 
     if query_json.detect_type == crate::contract::constant::DETECT_TYPE_FUNNEL_LEGACY {
-        return Err("Funnel L1 has been removed; migrate this query to K-means"
-            .to_string()
-            .into());
+        return Err(RsodError::Validation(
+            "Funnel L1 has been removed; migrate this query to K-means",
+        ));
     }
 
     let engine = detector_by_name(&query_json.detect_type)
-        .ok_or_else(|| format!("unknown detect type: {}", query_json.detect_type))?;
+        .ok_or(RsodError::Validation("Unknown detect type"))?;
 
     if engine.query_kind() == QueryKind::HistoryCurrentDual {
-        // Storage is one-shot: initialize best-effort so persisted models use
-        // the configured backend (SQLite in-memory in trial mode).
-        // Panic-isolated (the Go-era FFI boundary caught panics here too).
-        match ml_call(|| {
-            rsod_storage::init_db_with_config(settings.trial_mode, &settings.pg_dsn(secrets))
-        }) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => debug!(error = %e, "failed to initialize storage"),
-            Err(e) => debug!(error = %e, "storage initialization panicked"),
-        }
         let (new_frames, current_frames) =
             process_history_current_dual_query(client, &query, &query_json).await?;
         let frames = if query_json.render_mode() == RenderMode::Visualization
@@ -199,7 +183,7 @@ fn checked_response(
         .iter()
         .map(|f| f.check())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+        .classify(ErrorKind::Internal, "check output frame")?;
     Ok(backend::DataResponse::new(ref_id, checked))
 }
 
@@ -214,7 +198,7 @@ async fn process_regular_query(
 ) -> rsod_core::Result<backend::DataResponse> {
     let ref_id = query.ref_id.clone();
     let engine = detector_by_name(&query_json.detect_type)
-        .ok_or_else(|| format!("unknown detect type: {}", query_json.detect_type))?;
+        .ok_or(RsodError::Validation("Unknown detect type"))?;
     let htr = effective_history_time_range(
         query_json.history_time_range,
         engine.default_history_duration_ms(),
@@ -240,32 +224,59 @@ async fn process_regular_query(
     // window moves.
     let rsp = history_cache::get_or_fetch(client, &body)
         .await
-        .map_err(|e| format!("datasource query: {}", e))?;
+        .context("datasource query")?;
 
-    let mut frames_out: Vec<Frame> = Vec::new();
-    for (resp_ref_id, data_response) in rsp.results {
-        if data_response.frames.is_empty() {
-            continue;
-        }
-        if resp_ref_id != ref_id {
-            // Only our own refId can appear (it was injected into the targets).
-            return Err("refId not found".to_string().into());
-        }
-        let mut new_frames = Vec::new();
-        for frame in &data_response.frames {
-            if frame.fields().is_empty() {
+    let permit = REGULAR_WORKERS
+        .acquire()
+        .await
+        .classify(ErrorKind::Internal, "acquire detection worker")?;
+    let storage = client.storage.clone();
+    let query_json = query_json.clone();
+    let mut guard = CancellationGuard::new();
+    let cancelled = guard.flag();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut frames_out: Vec<Frame> = Vec::new();
+        for (resp_ref_id, data_response) in rsp.results {
+            if data_response.frames.is_empty() {
                 continue;
             }
-            new_frames.push(process_detect(query_json, &body, frame, &ref_id)?);
+            if resp_ref_id != ref_id {
+                // Only our own refId can appear (it was injected into the targets).
+                return Err(RsodError::Upstream {
+                    status: None,
+                    message: "unexpected refId".into(),
+                });
+            }
+            let mut new_frames = Vec::new();
+            for frame in &data_response.frames {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(RsodError::Cancelled);
+                }
+                if frame.fields().is_empty() {
+                    continue;
+                }
+                new_frames.push(process_detect(
+                    &query_json,
+                    &body,
+                    frame,
+                    &ref_id,
+                    &storage,
+                )?);
+            }
+            if query_json.render_mode() == RenderMode::Visualization {
+                frames_out.extend(data_response.frames);
+                frames_out.extend(new_frames);
+            } else {
+                frames_out.extend(new_frames);
+            }
         }
-        if query_json.render_mode() == RenderMode::Visualization {
-            frames_out.extend(data_response.frames);
-            frames_out.extend(new_frames);
-        } else {
-            frames_out.extend(new_frames);
-        }
-    }
-    checked_response(ref_id, frames_out)
+        checked_response(ref_id, frames_out)
+    })
+    .await
+    .classify(ErrorKind::Internal, "run detection worker")?;
+    guard.disarm();
+    result
 }
 
 /// Run the engine's detection for one frame and render the result. Mirrors the
@@ -276,9 +287,10 @@ fn process_detect(
     body: &ProxyQueryBody,
     frame: &Frame,
     ref_id: &str,
+    storage: &Storage,
 ) -> rsod_core::Result<Frame> {
     let engine = detector_by_name(&query_json.detect_type)
-        .ok_or_else(|| format!("unknown detect type: {}", query_json.detect_type))?;
+        .ok_or(RsodError::Validation("Unknown detect type"))?;
 
     let series_key = frame_series_key(frame);
     let uk_uuid = UniqueKeysUuid {
@@ -327,6 +339,7 @@ fn process_detect(
     }
 
     let req = DetectRequest {
+        storage: Some(storage),
         current: TimeSeriesInput::new(&cts, &cvals),
         history: TimeSeriesInput::new(&hts, &hvals),
         hyper_params: query_json.hyper_params.clone(),
@@ -356,7 +369,7 @@ async fn process_history_current_dual_query(
     query_json: &Alert4MLQueryJson,
 ) -> rsod_core::Result<(Vec<Frame>, Vec<Frame>)> {
     let engine = detector_by_name(&query_json.detect_type)
-        .ok_or_else(|| format!("unknown detect type: {}", query_json.detect_type))?;
+        .ok_or(RsodError::Validation("Unknown detect type"))?;
     let htr = effective_history_time_range(
         query_json.history_time_range,
         engine.default_history_duration_ms(),
@@ -371,11 +384,12 @@ async fn process_history_current_dual_query(
 
     let hist_rsp = history_cache::get_or_fetch_chunked(client, &history_body)
         .await
-        .map_err(|e| format!("detection history query: {}", e))?;
+        .context("detection history query")?;
     // Current window stays uncached — it must track the live panel range.
-    let cur_rsp = history_cache::fetch_uncached(client, &current_body)
+    let history_points = history_cache::check_points(&hist_rsp, 0)?;
+    let mut cur_rsp = history_cache::fetch_uncached(history_points, client, &current_body)
         .await
-        .map_err(|e| format!("detection current query: {}", e))?;
+        .context("detection current query")?;
 
     let hist_frames = hist_rsp
         .results
@@ -385,8 +399,8 @@ async fn process_history_current_dual_query(
         .unwrap_or(&[]);
     let Some(cur_frames) = cur_rsp
         .results
-        .get(&query.ref_id)
-        .map(|r| &r.frames)
+        .remove(&query.ref_id)
+        .map(|r| r.frames)
         .filter(|frames| !frames.is_empty())
     else {
         // An empty current range is Grafana NoData, not a datasource error.
@@ -395,39 +409,24 @@ async fn process_history_current_dual_query(
         return Ok((Vec::new(), Vec::new()));
     };
 
-    // The planner can only estimate per-series cost before the upstream call.
-    // Enforce the instance query budget again using every row actually
-    // returned across history, current and all series before starting ML.
-    let actual_raw_points = hist_frames
-        .iter()
-        .chain(cur_frames.iter())
-        .try_fold(0usize, |total, frame| {
-            let value_columns = frame.fields().len().saturating_sub(1).max(1);
-            frame_row_count(frame)
-                .checked_mul(value_columns)
-                .and_then(|points| total.checked_add(points))
-        })
-        .ok_or_else(|| "BudgetExceeded: returned point count overflow".to_string())?;
-    ensure_raw_point_budget(actual_raw_points)?;
-
     let mut new_frames = Vec::new();
-    for (frame_idx, f) in cur_frames.iter().enumerate() {
+    let history_index = series_index(hist_frames);
+    for f in &cur_frames {
         if f.fields().is_empty() {
             continue;
         }
         // Match history/current by full series identity; never silently pair
         // series by response order.
-        let current = crate::tools::clone_frame(f)?;
+        let series_key = frame_series_key(f);
         // Missing history for one series is an unavailable/warming detector,
         // not a normal result and not a whole-query failure. Empty training
         // input produces validity=false, rendered as null in AlertSignal.
-        let (hts, hvals) = match match_history_frame(hist_frames, f, frame_idx) {
-            Some(history) => extract_timeseries_preserve_missing(history)?,
-            None => (Vec::new(), Vec::new()),
+        let (hts, hvals) = match history_index.get(&series_key) {
+            Some(SeriesMatch::Unique(i)) => extract_timeseries_preserve_missing(&hist_frames[*i])?,
+            Some(SeriesMatch::Ambiguous) | None => (Vec::new(), Vec::new()),
         };
-        let (cts, cvals) = extract_timeseries_preserve_missing(&current)?;
+        let (cts, cvals) = extract_timeseries_preserve_missing(f)?;
 
-        let series_key = frame_series_key(f);
         let uk_uuid = UniqueKeysUuid {
             detect_type: &query_json.detect_type,
             support_detect: &query_json.support_detect,
@@ -450,12 +449,14 @@ async fn process_history_current_dual_query(
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| "K-means worker pool is unavailable".to_string())?;
+            .classify(ErrorKind::Internal, "acquire K-means worker")?;
         let mut cancellation_guard = CancellationGuard::new();
         let cancelled = cancellation_guard.flag();
+        let storage = client.storage.clone();
         let detected = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let req = DetectRequest {
+                storage: Some(storage.as_ref()),
                 current: TimeSeriesInput::new(&cts, &cvals),
                 history: TimeSeriesInput::new(&hts, &hvals),
                 hyper_params,
@@ -467,7 +468,13 @@ async fn process_history_current_dual_query(
         })
         .await;
         cancellation_guard.disarm();
-        let detected = detected.map_err(|e| format!("K-means worker failed: {e}"))?;
+        let detected = detected.map_err(|e| {
+            if e.is_cancelled() {
+                RsodError::Cancelled
+            } else {
+                RsodError::external(ErrorKind::Internal, "K-means worker failed", e)
+            }
+        })?;
         let DetectOutput { mut result, method } = detected??;
         if method == rsod_core::DetectionMethod::Clustering
             && query_json.render_mode() != RenderMode::AlertSignal
@@ -486,13 +493,7 @@ async fn process_history_current_dual_query(
             query_json.render_mode(),
         )?);
     }
-    // Rebuild the current frames (SDK frames do not implement Clone) — they
-    // are returned so the caller can emit them alongside the new frames.
-    let cur_frames_owned: Vec<Frame> = cur_frames
-        .iter()
-        .map(crate::tools::clone_frame)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((new_frames, cur_frames_owned))
+    Ok((new_frames, cur_frames))
 }
 
 /// Build fixed-resolution history/current upstream query bodies.
@@ -510,7 +511,7 @@ fn build_history_current_dual_query_bodies(
     let requested_from = query.time_range.from;
     let requested_to = query.time_range.to;
     if requested_to < requested_from {
-        return Err("detection panel time range is empty".to_string().into());
+        return Err(RsodError::Validation("detection panel time range is empty"));
     }
     let plan = DetectionQueryPlan::new(
         requested_from,
@@ -605,10 +606,12 @@ fn model_uuid_for_query(
     targets: &[serde_json::Value],
 ) -> rsod_core::Result<String> {
     let training_hyper_params = kmeans_training_hyper_params(hyper_params);
-    let hyper_params = serde_json::to_string(&training_hyper_params)
-        .map_err(|e| format!("failed to serialize model hyperparameters: {e}"))?;
+    let hyper_params = serde_json::to_string(&training_hyper_params).classify(
+        ErrorKind::Model,
+        "failed to serialize model hyperparameters",
+    )?;
     let targets = serde_json::to_string(targets)
-        .map_err(|e| format!("failed to serialize model targets: {e}"))?;
+        .classify(ErrorKind::Model, "failed to serialize model targets")?;
     let extra = format!(
         "{{\"intervalMs\":{},\"preprocessingVersion\":1,\"hyperParams\":{},\"targets\":{}}}",
         detect_interval_ms, hyper_params, targets
@@ -636,6 +639,7 @@ mod tests {
             panic!("Uniform::new called with `low >= high`");
         })
         .unwrap_err();
+        assert_eq!(err.kind(), rsod_core::ErrorKind::Panic);
         let err = err.to_string();
         assert!(
             err.contains("algorithm panicked") && err.contains("low >= high"),
@@ -661,8 +665,9 @@ mod tests {
         let err = ensure_raw_point_budget(
             crate::detection_query_plan::MAX_RAW_POINTS_PER_QUERY as usize + 1,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        assert_eq!(err.kind(), rsod_core::ErrorKind::BudgetExceeded);
+        let err = err.to_string();
         assert!(err.contains("BudgetExceeded"));
         assert!(err.contains("across all series"));
     }
@@ -834,7 +839,8 @@ mod tests {
             unique_keys: Default::default(),
         };
 
-        let out = super::process_detect(&query_json, &body, &frame, "A")
+        let storage = rsod_storage::Storage::new("forecast-test".into(), None);
+        let out = super::process_detect(&query_json, &body, &frame, "A", &storage)
             .expect("forecast pipeline must succeed");
 
         let value = serde_json::to_value(&out).expect("frame must serialize");

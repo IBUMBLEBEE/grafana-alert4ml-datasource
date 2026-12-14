@@ -4,6 +4,8 @@
 //! `github.com/xhit/go-str2duration/v2` (units: ns/us/µs/μs/ms/s/m/h/d/w;
 //! compound and fractional values allowed).
 
+use crate::RsodError;
+
 /// Parse a Go-str2duration string into milliseconds.
 /// Units: ns, us, µs, μs, ms, s, m, h, d, w. Supports compounds ("2h45m"),
 /// fractions ("1.5h") and a leading sign.
@@ -19,7 +21,10 @@ pub fn parse_duration_ms(s: &str) -> crate::Result<i64> {
         return Ok(0);
     }
     if s.is_empty() {
-        return Err(format!("time: invalid duration \"{}\"", orig).into());
+        return Err(RsodError::InvalidConfig(format!(
+            "time: invalid duration \"{}\"",
+            orig
+        )));
     }
     let mut total_ns: i64 = 0;
     while !s.is_empty() {
@@ -53,7 +58,10 @@ pub fn parse_duration_ms(s: &str) -> crate::Result<i64> {
             }
         }
         if !saw_digit && frac.is_none() {
-            return Err(format!("time: invalid duration \"{}\"", orig).into());
+            return Err(RsodError::InvalidConfig(format!(
+                "time: invalid duration \"{}\"",
+                orig
+            )));
         }
         // Consume the unit (letters until the next digit/dot).
         let unit_start = idx;
@@ -63,7 +71,10 @@ pub fn parse_duration_ms(s: &str) -> crate::Result<i64> {
         let unit = &s[unit_start..chars.get(idx).map(|(i, _)| *i).unwrap_or(s.len())];
         s = &s[chars.get(idx).map(|(i, _)| *i).unwrap_or(s.len())..];
         if unit.is_empty() {
-            return Err(format!("time: missing unit in duration \"{}\"", orig).into());
+            return Err(RsodError::InvalidConfig(format!(
+                "time: missing unit in duration \"{}\"",
+                orig
+            )));
         }
         let unit_ns = match unit {
             "ns" => 1i64,
@@ -75,27 +86,28 @@ pub fn parse_duration_ms(s: &str) -> crate::Result<i64> {
             "d" => 24 * 3600 * 1_000_000_000,
             "w" => 168 * 3600 * 1_000_000_000,
             _ => {
-                return Err(
-                    format!("time: unknown unit \"{}\" in duration \"{}\"", unit, orig).into(),
-                )
+                return Err(RsodError::InvalidConfig(format!(
+                    "time: unknown unit \"{}\" in duration \"{}\"",
+                    unit, orig
+                )))
             }
         };
-        let v: i64 = digits
-            .parse()
-            .map_err(|_| format!("time: invalid duration \"{}\"", orig))?;
-        let mut ns = v
-            .checked_mul(unit_ns)
-            .ok_or_else(|| format!("time: invalid duration \"{}\"", orig))?;
+        let v: i64 = digits.parse().map_err(|_| {
+            RsodError::InvalidConfig(format!("time: invalid duration \"{}\"", orig))
+        })?;
+        let mut ns = v.checked_mul(unit_ns).ok_or_else(|| {
+            RsodError::InvalidConfig(format!("time: invalid duration \"{}\"", orig))
+        })?;
         if let Some((f, scale)) = frac {
             // Mirrors Go: v += int64(float64(f) * (float64(unit)/scale))
             let extra = ((f as f64) * (unit_ns as f64) / scale) as i64;
-            ns = ns
-                .checked_add(extra)
-                .ok_or_else(|| format!("time: invalid duration \"{}\"", orig))?;
+            ns = ns.checked_add(extra).ok_or_else(|| {
+                RsodError::InvalidConfig(format!("time: invalid duration \"{}\"", orig))
+            })?;
         }
-        total_ns = total_ns
-            .checked_add(ns)
-            .ok_or_else(|| format!("time: invalid duration \"{}\"", orig))?;
+        total_ns = total_ns.checked_add(ns).ok_or_else(|| {
+            RsodError::InvalidConfig(format!("time: invalid duration \"{}\"", orig))
+        })?;
     }
     if neg {
         total_ns = -total_ns;
@@ -123,7 +135,10 @@ pub fn parse_periods(durations: &str, interval_ms: i64) -> crate::Result<Vec<u64
         };
         let ms = parse_duration_ms(&with_unit)?;
         if interval_ms <= 0 {
-            return Err(format!("intervalMs must be > 0, got {}", interval_ms).into());
+            return Err(RsodError::InvalidConfig(format!(
+                "intervalMs must be > 0, got {}",
+                interval_ms
+            )));
         }
         periods.push((ms / interval_ms) as u64);
     }
@@ -136,14 +151,17 @@ mod tests {
 
     #[test]
     fn durations() {
-        assert_eq!(parse_duration_ms("24h"), Ok(24 * 3600 * 1000));
-        assert_eq!(parse_duration_ms("7d"), Ok(7 * 24 * 3600 * 1000));
-        assert_eq!(parse_duration_ms("1w"), Ok(7 * 24 * 3600 * 1000));
-        assert_eq!(parse_duration_ms("2h45m"), Ok((2 * 3600 + 45 * 60) * 1000));
-        assert_eq!(parse_duration_ms("1.5h"), Ok(90 * 60 * 1000));
-        assert_eq!(parse_duration_ms("30m"), Ok(30 * 60 * 1000));
-        assert_eq!(parse_duration_ms("500ms"), Ok(500));
-        assert_eq!(parse_duration_ms("0"), Ok(0));
+        assert_eq!(parse_duration_ms("24h").unwrap(), 24 * 3600 * 1000);
+        assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 24 * 3600 * 1000);
+        assert_eq!(parse_duration_ms("1w").unwrap(), 7 * 24 * 3600 * 1000);
+        assert_eq!(
+            parse_duration_ms("2h45m").unwrap(),
+            (2 * 3600 + 45 * 60) * 1000
+        );
+        assert_eq!(parse_duration_ms("1.5h").unwrap(), 90 * 60 * 1000);
+        assert_eq!(parse_duration_ms("30m").unwrap(), 30 * 60 * 1000);
+        assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_duration_ms("0").unwrap(), 0);
         assert!(parse_duration_ms("1y").is_err());
         assert!(parse_duration_ms("").is_err());
         assert!(parse_duration_ms("abc").is_err());
@@ -151,10 +169,10 @@ mod tests {
 
     #[test]
     fn periods() {
-        assert_eq!(parse_periods("24h,7d", 3_600_000), Ok(vec![24, 168]));
-        assert_eq!(parse_periods("24 7d", 3_600_000), Ok(vec![24, 168]));
-        assert_eq!(parse_periods("24", 3_600_000), Ok(vec![24])); // bare int → hours
-        assert_eq!(parse_periods("", 3_600_000), Ok(vec![]));
+        assert_eq!(parse_periods("24h,7d", 3_600_000).unwrap(), vec![24, 168]);
+        assert_eq!(parse_periods("24 7d", 3_600_000).unwrap(), vec![24, 168]);
+        assert_eq!(parse_periods("24", 3_600_000).unwrap(), vec![24]); // bare int → hours
+        assert!(parse_periods("", 3_600_000).unwrap().is_empty());
         assert!(parse_periods("24h", 0).is_err());
     }
 }

@@ -4274,7 +4274,6 @@ dependencies = [
  "inventory",
  "perpetual",
  "rsod-core",
- "rsod-storage",
  "rsod-utils",
  "serde",
  "serde_json",
@@ -4299,7 +4298,6 @@ dependencies = [
  "postgres",
  "rsod-core",
  "rusqlite",
- "serde",
 ]
 
 [[package]]
