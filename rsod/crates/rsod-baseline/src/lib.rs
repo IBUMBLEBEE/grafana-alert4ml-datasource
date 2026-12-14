@@ -225,6 +225,7 @@ pub fn calculate_dynamic_baseline(
     history_df: DataFrame,
     options: &BaselineOptions,
 ) -> rsod_core::Result<DataFrame> {
+    options.validate()?;
     // If trend type is None, return original data directly without any baseline calculation
     if matches!(options.trend_type, TrendType::None) {
         return Ok(df
@@ -274,27 +275,12 @@ pub fn calculate_dynamic_baseline(
         TrendType::None => (None, None), // No seasonal grouping, aggregate only by hour
     };
 
-    // Parse interval configuration (minutes). <60 means split intervals within the hour; >=60 is equivalent to hourly
-    let interval_mins: i64 = options.interval_mins.unwrap_or(60) as i64;
-
-    // Generate hour and key columns on both datasets;
-    // For df (current data), additionally generate interval_end_minute column for intra-hour bucketing (historical baseline still aggregates only by hour).
+    // Current intervals are half-open within each UTC hour. A sample
+    // exactly on a boundary belongs to the next slot (including minute 30).
     let df_lazy = {
-        // Calculate interval upper bound (e.g., interval=15 => 15,30,45,60), interval=60 => always 60
-        let minute_col = col("ts_dt").dt().minute().cast(DataType::Int64);
-        let interval_lit = lit(interval_mins);
-        let computed_bucket = (((minute_col.clone() + (interval_lit.clone() - lit(1i64)))
-            / interval_lit.clone())
-        .cast(DataType::Int64))
-            * interval_lit.clone();
-        let bucket_nonzero = when(minute_col.clone().eq(lit(0i64)))
-            .then(interval_lit.clone())
-            .otherwise(computed_bucket.clone());
-        let interval_end_minute = when(bucket_nonzero.clone().gt(lit(60i64)))
-            .then(lit(60i64))
-            .otherwise(bucket_nonzero)
-            .alias("interval_end_minute");
-
+        let minute = col("ts_dt").dt().minute().cast(DataType::Int64);
+        let interval = lit(i64::from(options.interval_mins()));
+        let slot = (minute.clone() - minute % interval).alias("slot");
         let mut lf = df
             .lazy()
             .with_columns([col(TIMESTAMP_COL)
@@ -304,10 +290,7 @@ pub fn calculate_dynamic_baseline(
         if let Some(expr) = key_expr_opt.clone() {
             lf = lf.with_columns([expr]);
         }
-        lf.with_columns([
-            // Always generate interval_end_minute; when interval=60, column value is always 60
-            interval_end_minute,
-        ])
+        lf.with_columns([slot])
     };
     let mut history_lazy = history_df
         .lazy()
@@ -364,24 +347,15 @@ pub fn calculate_dynamic_baseline(
 
     // --- Step 4: Calculate statistics for current data and left join with historical baseline ---
     let current_stats = {
-        let mut current_group_keys: Vec<Expr> = vec![];
-
-        // Determine grouping strategy based on trend type
-        match options.trend_type {
-            TrendType::Daily => {
-                // Daily: Group by date+hour to preserve detailed information
-                current_group_keys.push(col("ts_dt").dt().date().alias("date"));
-                current_group_keys.push(col("hour"));
-                current_group_keys.push(col("interval_end_minute"));
-            }
-            _ => {
-                // Weekly/Monthly: Group by seasonal key+hour
-                if let Some(key_name) = key_name_opt {
-                    current_group_keys.push(col(key_name));
-                }
-                current_group_keys.push(col("hour"));
-                current_group_keys.push(col("interval_end_minute"));
-            }
+        // Season keys select historical statistics. They must not collapse
+        // different dates in a multi-week or multi-month current window.
+        let mut current_group_keys = vec![
+            col("ts_dt").dt().date().alias("date"),
+            col("hour"),
+            col("slot"),
+        ];
+        if let Some(key_name) = key_name_opt {
+            current_group_keys.push(col(key_name));
         }
 
         df_lazy
@@ -389,34 +363,12 @@ pub fn calculate_dynamic_baseline(
             .agg([
                 col(METRIC_VALUE_COL).sum().alias("curr_sum"),
                 col(METRIC_VALUE_COL).count().alias("curr_count"),
-                col(TIMESTAMP_COL).first().alias(TIMESTAMP_COL), // Keep first timestamp
+                col(TIMESTAMP_COL).min().alias(TIMESTAMP_COL),
             ])
             .with_columns([
                 (col("curr_sum") / col("curr_count").cast(DataType::Float64))
                     .alias("Current_Value"),
             ])
-    };
-
-    // Dynamic sort keys
-    let _sort_cols: Vec<Expr> = {
-        let mut cols: Vec<Expr> = vec![];
-
-        // Add sort keys based on trend type
-        match options.trend_type {
-            TrendType::Daily => {
-                cols.push(col("date"));
-                cols.push(col("hour"));
-                cols.push(col("interval_end_minute"));
-            }
-            _ => {
-                if let Some(key_name) = key_name_opt {
-                    cols.push(col(key_name));
-                }
-                cols.push(col("hour"));
-                cols.push(col("interval_end_minute"));
-            }
-        }
-        cols
     };
 
     // Get standard deviation multiplier (prefer std_dev_multiplier, if not set then use confidence_level conversion)
@@ -540,6 +492,7 @@ mod tests {
         let result = baseline_detect(current.as_input(), history.as_input(), &options)
             .expect("baseline_detect should succeed on fixed testdata fixtures");
 
+        assert_eq!(result.timestamps, current_timestamps);
         let label_by_timestamp: HashMap<i64, u8> =
             current_timestamps.into_iter().zip(labels).collect();
         let aligned_labels: Vec<u8> = result
@@ -580,6 +533,19 @@ mod tests {
         );
         assert_eq!(result.timestamps.len(), result.anomalies.len());
         assert_eq!(result.timestamps.len(), result.values.len());
+    }
+
+    #[test]
+    fn current_buckets_keep_dates_and_half_open_boundaries() {
+        let day = 86400.0;
+        let times = [0., 29. * 60., 30. * 60., 7. * day, 31. * day];
+        let current = TimeSeriesInput::new(&times, &[1.; 5]);
+        let history = TimeSeriesInput::new(&[-7. * 86400.], &[1.]);
+        for trend in [TrendType::Daily, TrendType::Weekly, TrendType::Monthly] {
+            let options = baseline_options(trend, "buckets");
+            let result = baseline_detect(current, history, &options).unwrap();
+            assert_eq!(result.timestamps, [0, 1800000, 604800000, 2678400000]);
+        }
     }
 
     #[test]
