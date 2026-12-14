@@ -52,7 +52,7 @@ static CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
         &["result"],
     )
     .unwrap();
-    for result in ["cover", "partial", "miss"] {
+    for result in ["cover", "partial", "miss", "coalesced"] {
         counts.with_label_values(&[result]);
     }
     counts

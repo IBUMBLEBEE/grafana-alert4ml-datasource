@@ -69,6 +69,10 @@ pub enum RsodError {
     #[error("algorithm panicked: {0}")]
     Panic(String),
 
+    /// Preserve the original classification and cause for concurrent callers.
+    #[error("{0}")]
+    Shared(#[source] std::sync::Arc<Self>),
+
     #[error("{operation}: {source}")]
     Context {
         operation: &'static str,
@@ -127,6 +131,7 @@ impl RsodError {
     pub fn root(&self) -> &Self {
         match self {
             Self::Context { source, .. } => source.root(),
+            Self::Shared(source) => source.root(),
             _ => self,
         }
     }
@@ -134,6 +139,7 @@ impl RsodError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Context { source, .. } => source.kind(),
+            Self::Shared(source) => source.kind(),
             Self::External { kind, .. } => *kind,
             Self::InvalidConfig(_) | Self::Validation(_) => ErrorKind::InvalidConfig,
             Self::MissingRateTooHigh { .. }

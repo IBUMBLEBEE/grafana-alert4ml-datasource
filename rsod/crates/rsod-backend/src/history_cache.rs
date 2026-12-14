@@ -11,6 +11,8 @@
 //!
 //! Caches **raw upstream frames**, not ML models.
 
+mod flight;
+
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -658,6 +660,15 @@ async fn get_or_fetch_with_mode(
     body: &ProxyQueryBody,
     chunked: bool,
 ) -> rsod_core::Result<GrafanaQueryDataResponse> {
+    let identity = flight::Key::new(client.cache_scope(), body, chunked)?;
+    flight::run(identity, || load_history(client, body, chunked)).await
+}
+
+async fn load_history(
+    client: &GrafanaClient,
+    body: &ProxyQueryBody,
+    chunked: bool,
+) -> rsod_core::Result<GrafanaQueryDataResponse> {
     let scope = client.cache_scope();
     let key = series_key(scope, body, chunked);
     let req_from = body.from;
@@ -839,7 +850,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_body(from_ms: i64, to_ms: i64) -> ProxyQueryBody {
+    pub(super) fn sample_body(from_ms: i64, to_ms: i64) -> ProxyQueryBody {
         ProxyQueryBody {
             queries: vec![json!({"refId": "A", "expr": "up", "maxDataPoints": 1500})],
             from: DateTime::from_timestamp_millis(from_ms).expect("from"),
@@ -848,7 +859,7 @@ mod tests {
         }
     }
 
-    fn empty_rsp() -> GrafanaQueryDataResponse {
+    pub(super) fn empty_rsp() -> GrafanaQueryDataResponse {
         GrafanaQueryDataResponse {
             results: HashMap::new(),
         }
@@ -1065,7 +1076,7 @@ mod tests {
         );
     }
 
-    fn sample_frame_rsp() -> GrafanaQueryDataResponse {
+    pub(super) fn sample_frame_rsp() -> GrafanaQueryDataResponse {
         use grafana_plugin_sdk::data::IntoField;
         let times = vec![1_700_000_000_000_i64, 1_700_000_060_000];
         let values = vec![1.0_f64, 2.0];
