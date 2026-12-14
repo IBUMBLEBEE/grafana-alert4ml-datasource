@@ -73,7 +73,13 @@ static READINESS: LazyLock<IntCounterVec> = LazyLock::new(|| {
         &["state"],
     )
     .unwrap();
-    for state in ["ready", "warming_up", "unavailable"] {
+    for state in [
+        "ready",
+        "warming_up",
+        "preliminary",
+        "partial_ready",
+        "unavailable",
+    ] {
         counts.with_label_values(&[state]);
     }
     counts
@@ -89,6 +95,8 @@ pub fn readiness(state: &rsod_core::DetectionReadiness) {
         .with_label_values(&[match state {
             Ready => "ready",
             WarmingUp => "warming_up",
+            Preliminary => "preliminary",
+            PartialReady => "partial_ready",
             Unavailable => "unavailable",
         }])
         .inc();

@@ -50,6 +50,12 @@ impl Archive {
     pub fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.models.capacity() * size_of::<(Fingerprint, KmeansModel)>()
+            + self
+                .models
+                .iter()
+                .filter(|(_, m)| m.calibration.is_some())
+                .count()
+                * size_of::<crate::Calibration>()
             + self.manifests.capacity() * size_of::<Manifest>()
             + self
                 .manifests
@@ -103,9 +109,19 @@ impl Archive {
         true
     }
 
+    pub fn trim(&mut self, limit: usize) {
+        // Keep the newest anchor warm even if older manifests exceed RAM.
+        while self.bytes() > limit && self.manifests.len() > 1 {
+            self.manifests.pop();
+            self.models
+                .retain(|(id, _)| self.manifests.iter().any(|m| m.windows.contains(id)));
+            self.models.shrink_to_fit();
+        }
+    }
+
     pub fn load(db: &dyn ModelStorage, uuid: &str) -> Option<Self> {
         let data = db
-            .load_limited(&format!("kmeans:v2:{uuid}"), DISK_LIMIT as usize)
+            .load_limited(&format!("kmeans:v3:{uuid}"), DISK_LIMIT as usize)
             .ok()??;
         if data.len() < 32 || blake3::hash(&data[32..]).as_bytes() != &data[..32] {
             return None;
@@ -126,7 +142,7 @@ impl Archive {
         let mut blob = blake3::hash(&bytes).as_bytes().to_vec();
         blob.extend(bytes);
         // Storage failure must not invalidate a successful detection.
-        let _ = db.save(&format!("kmeans:v2:{uuid}"), &blob);
+        let _ = db.save(&format!("kmeans:v3:{uuid}"), &blob);
     }
 }
 
@@ -142,6 +158,7 @@ mod tests {
             centers: [[0.1; 6]; 2],
             min_distance: 0.,
             max_distance: 1.,
+            calibration: None,
         };
         let mut archive = Archive::default();
         for i in 1..=10u8 {
@@ -158,9 +175,9 @@ mod tests {
         assert!(loaded.find(&[0; 32]).is_none());
         assert_eq!(loaded.find(&[10; 32]), Some(&model));
         assert_eq!(loaded.find(&[9; 32]), Some(&model));
-        let mut bytes = db.load("kmeans:v2:series").unwrap().unwrap();
+        let mut bytes = db.load("kmeans:v3:series").unwrap().unwrap();
         bytes[33] ^= 1;
-        db.save("kmeans:v2:series", &bytes).unwrap();
+        db.save("kmeans:v3:series", &bytes).unwrap();
         assert!(Archive::load(&db, "series").is_none());
     }
 }

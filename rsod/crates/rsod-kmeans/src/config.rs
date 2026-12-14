@@ -16,6 +16,7 @@ pub struct KmeansOptions {
     pub max_iterations: usize,
     pub seed: u64,
     pub persist_model: bool,
+    pub v2: Option<crate::V2Options>,
 }
 
 impl Default for KmeansOptions {
@@ -31,12 +32,16 @@ impl Default for KmeansOptions {
             max_iterations: 1000,
             seed: 0x4b4d_4541_4e53,
             persist_model: true,
+            v2: None,
         }
     }
 }
 
 impl KmeansOptions {
     pub fn validate(&self) -> rsod_core::Result<()> {
+        if let Some(v2) = &self.v2 {
+            v2.validate()?;
+        }
         if self.train_window_secs <= 0 || self.retrain_every_secs <= 0 {
             return Err(rsod_core::RsodError::Validation(
                 "trainWindowSecs and retrainEverySecs must be > 0",
@@ -75,12 +80,23 @@ impl KmeansOptions {
         Ok(())
     }
 
+    pub fn profile(&self) -> crate::Profile {
+        self.v2
+            .as_ref()
+            .map_or(crate::Profile::Legacy, |v| v.profile)
+    }
+
     fn checked_history_duration_ms(&self) -> Option<i64> {
         // Include one extra period for alignment to the retraining grid.
         let periods = i64::try_from(self.max_models).ok()?;
         self.retrain_every_secs
             .checked_mul(periods)?
             .checked_add(self.train_window_secs)?
+            .checked_add(if self.profile() == crate::Profile::Seasonal {
+                86400
+            } else {
+                0
+            })?
             .checked_mul(1000)
     }
 

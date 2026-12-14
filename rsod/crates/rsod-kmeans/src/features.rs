@@ -127,3 +127,57 @@ mod tests {
         assert_ne!(before[19], after[19]);
     }
 }
+
+/// Profiles use the same validity grid. Each row uses only the current and
+/// earlier observations. A missing seasonal counterpart is not imputed.
+pub(crate) fn profiled(
+    times: &[f64],
+    values: &[f64],
+    step: i64,
+    profile: crate::Profile,
+) -> rsod_core::Result<Vec<Option<FeaturePoint>>> {
+    use crate::Profile;
+    let mut features = build_features(times, values, step)?;
+    if profile == Profile::Legacy {
+        return Ok(features);
+    }
+    let mut previous_day = std::collections::HashMap::new();
+    for (i, row) in features.iter_mut().enumerate() {
+        let ms = (times[i] * 1000.).round() as i64;
+        let mut seasonal = None;
+        if profile == Profile::Seasonal && times[i].is_finite() {
+            seasonal = ms
+                .checked_sub(86_400_000)
+                .and_then(|t| previous_day.get(&t).copied());
+            previous_day.insert(ms, values[i]);
+        }
+        let Some(point) = row else { continue };
+        let slice = &values[i - FEATURE_CONTEXT_POINTS..=i];
+        let mean = slice.iter().sum::<f64>() / slice.len() as f64;
+        let vol =
+            (slice.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / slice.len() as f64).sqrt();
+        let recent = values[i - 2..=i].iter().sum::<f64>() / 3.;
+        let delta = values[i] - values[i - 1];
+        let last = if profile == Profile::Seasonal {
+            let Some(prior) = seasonal else {
+                *row = None;
+                continue;
+            };
+            values[i] - prior
+        } else {
+            slice.windows(2).rev().take_while(|w| w[0] == w[1]).count() as f64
+        };
+        point.values = [
+            values[i],
+            delta,
+            delta - (values[i - 1] - values[i - 2]),
+            vol,
+            recent - mean,
+            last,
+        ];
+        if !point.values.iter().all(|v| v.is_finite()) {
+            *row = None;
+        }
+    }
+    Ok(features)
+}

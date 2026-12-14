@@ -45,6 +45,7 @@ mod tests {
             centers: [[0.0; 6], [0.0; 6]],
             min_distance: 0.0,
             max_distance: 1.0,
+            calibration: None,
         };
         let anomalous = KmeansModel {
             window_start: 0,
@@ -52,6 +53,7 @@ mod tests {
             centers: [[10.0; 6], [10.0; 6]],
             min_distance: 0.0,
             max_distance: 1.0,
+            calibration: None,
         };
         let ensemble = KmeansEnsemble {
             version: 1,
@@ -71,6 +73,7 @@ mod tests {
             centers: [[0.0; 6], [0.0; 6]],
             min_distance: 0.0,
             max_distance: 1.0,
+            calibration: None,
         };
         let ensemble = KmeansEnsemble {
             version: 1,
@@ -99,6 +102,7 @@ mod tests {
             centers: [[0.0; 6], [0.0; 6]],
             min_distance: 0.0,
             max_distance: 1.0,
+            calibration: None,
         };
         let normal = KmeansModel {
             window_start: 0,
@@ -106,6 +110,7 @@ mod tests {
             centers: [[0.99, 0.0, 0.0, 0.0, 0.0, 0.0]; 2],
             min_distance: 0.0,
             max_distance: 1.0,
+            calibration: None,
         };
         let vector = [0.99, 0.0, 0.0, 0.0, 0.0, 0.0];
 

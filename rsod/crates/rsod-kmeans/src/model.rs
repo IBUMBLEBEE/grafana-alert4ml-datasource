@@ -14,6 +14,8 @@ pub struct KmeansModel {
     pub centers: [FeatureVector; 2],
     pub min_distance: f64,
     pub max_distance: f64,
+    #[serde(default)]
+    pub calibration: Option<Box<crate::Calibration>>,
 }
 
 impl KmeansModel {
@@ -92,6 +94,7 @@ impl KmeansModel {
             centers,
             min_distance,
             max_distance,
+            calibration: None,
         })
     }
 
@@ -161,7 +164,7 @@ fn mean_center_distance(vector: &FeatureVector, centers: &[FeatureVector; 2]) ->
     (euclidean(vector, &centers[0]) + euclidean(vector, &centers[1])) / 2.0
 }
 
-fn euclidean(a: &FeatureVector, b: &FeatureVector) -> f64 {
+pub(crate) fn euclidean(a: &FeatureVector, b: &FeatureVector) -> f64 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).powi(2))

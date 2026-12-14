@@ -1,7 +1,7 @@
 use hashlink::LinkedHashMap;
 use rsod_core::{
-    DetectOutput, DetectRequest, DetectionDiagnostics, DetectionMethod, DetectionReadiness,
-    DetectionResult, Detector, ErrorKind, ExternalResultExt, InputKind, QueryKind, RsodError,
+    DetectOutput, DetectRequest, DetectionDiagnostics, DetectionMethod, DetectionResult, Detector,
+    ErrorKind, ExternalResultExt, InputKind, QueryKind, RsodError,
 };
 use serde_json::Value;
 #[cfg(test)]
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::{KmeansOptions, FEATURE_CONTEXT_POINTS};
 use crate::ensemble::KmeansEnsemble;
-use crate::features::{build_features, FeaturePoint, FeatureVector};
+use crate::features::{profiled, FeaturePoint, FeatureVector};
 use crate::model::KmeansModel;
 use crate::storage::{Archive, Fingerprint};
 
@@ -18,7 +18,7 @@ const MODEL_VERSION: u32 = 1;
 const DEFAULT_DETECT_INTERVAL_MS: i64 = 60_000;
 const MIN_TRAIN_COVERAGE: f64 = 0.90;
 const PROCESS_MODEL_CACHE_CAPACITY: usize = 1024;
-// Fixed-size KmeansModel values have no indirect allocations. Bound the total
+// Count model payloads, calibration boxes and manifests. Bound the total
 // retained snapshot payload at 16 MiB without locking other in-flight slots.
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
 
@@ -106,7 +106,8 @@ fn expected_anchor(current_start: f64, retrain_every_secs: i64) -> i64 {
 
 fn training_hash(options: &KmeansOptions, interval_ms: i64) -> blake3::Hasher {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"rsod-kmeans:features-v1:fit-v1");
+    hash.update(b"rsod-kmeans:features-v2:fit-v2");
+    hash.update(&[options.v2.as_ref().map_or(0, |v| v.profile as u8 + 1)]);
     for number in [
         interval_ms as u64,
         options.train_window_secs as u64,
@@ -136,6 +137,13 @@ fn window_hash(
     for i in first..=last {
         hash.update(&times[i].to_bits().to_le_bytes());
         hash.update(&values[i].to_bits().to_le_bytes());
+    }
+    // Include derived inputs such as same-time-yesterday values that may
+    // reach beyond the local eight-sample context.
+    for p in points {
+        for v in p.values {
+            hash.update(&v.to_le_bytes());
+        }
     }
     *hash.finalize().as_bytes()
 }
@@ -259,7 +267,12 @@ fn fit_windows(
             },
         });
     }
-    let features = build_features(history_timestamps, history_values, interval_ms)?;
+    let features = profiled(
+        history_timestamps,
+        history_values,
+        interval_ms,
+        options.profile(),
+    )?;
     let index = TrainingIndex::new(&features);
     let mut vectors = Vec::new();
     let mut models = Vec::new();
@@ -308,14 +321,28 @@ fn fit_windows(
         }
         trained += 1;
         deterministic_sample(&points, options.max_train_vectors, &mut vectors);
-        models.push(KmeansModel::train_with_cancel(
+        let calibration = options
+            .v2
+            .as_ref()
+            .map(|v| crate::Calibration::normalize(&mut vectors, coverage, v.profile));
+        if vectors.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(RsodError::Preprocessing(
+                "nonfinite training feature".into(),
+            ));
+        }
+        let mut model = KmeansModel::train_with_cancel(
             &vectors,
             window_start,
             window_end,
             options.seed ^ window_end as u64,
             options.max_iterations,
             cancelled,
-        )?);
+        )?;
+        if let Some(mut calibration) = calibration {
+            calibration.fit(&model, &vectors);
+            model.calibration = Some(Box::new(calibration));
+        }
+        models.push(model);
     }
     Ok(Fit {
         input,
@@ -340,6 +367,11 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
     }
     if req.is_cancelled() {
         return Err(RsodError::Cancelled);
+    }
+    if options.profile() == crate::Profile::Seasonal && 86_400_000 % req.interval_ms != 0 {
+        return Err(RsodError::Validation(
+            "Seasonal K-means requires a step dividing one day",
+        ));
     }
     let anchor = expected_anchor(req.current.timestamps[0], options.retrain_every_secs);
     let cancelled = req.cancelled.as_deref();
@@ -387,17 +419,13 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             archive.save(db, &req.uuid);
         }
     }
+    archive.trim(MAX_SNAPSHOT_BYTES);
     if archive.bytes() > MAX_SNAPSHOT_BYTES {
         *state = None;
     }
     drop(guard);
     let active_models = ensemble.models.len();
-    let ready = active_models >= options.min_models_for_alert;
-    let readiness = if ready {
-        DetectionReadiness::Ready
-    } else {
-        DetectionReadiness::WarmingUp
-    };
+    let (readiness, ready) = crate::v2::readiness(active_models, options);
     let reason = (!ready).then(|| {
         format!(
             "trained {active_models}/{} required models",
@@ -418,27 +446,46 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         .iter()
         .position(|timestamp| *timestamp >= current_start)
         .unwrap_or(req.history.len());
-    let context_start = history_end.saturating_sub(FEATURE_CONTEXT_POINTS);
+    let mut context_start = history_end.saturating_sub(FEATURE_CONTEXT_POINTS);
+    if options.profile() == crate::Profile::Seasonal {
+        context_start = context_start.min(
+            req.history.timestamps[..history_end].partition_point(|t| *t < current_start - 86400.),
+        );
+    }
     let mut timestamps = req.history.timestamps[context_start..history_end].to_vec();
     let mut values = req.history.values[context_start..history_end].to_vec();
     let context_len = timestamps.len();
     timestamps.extend_from_slice(req.current.timestamps);
     values.extend_from_slice(req.current.values);
-    let features = build_features(&timestamps, &values, req.interval_ms)?;
+    let features = profiled(&timestamps, &values, req.interval_ms, options.profile())?;
+    let mut decision = crate::v2::Decision::default();
 
     let mut anomalies = vec![0.0; req.current.len()];
     let mut scores = vec![f64::NAN; req.current.len()];
     let mut validity = vec![false; req.current.len()];
     for (current_index, result_index) in (context_len..features.len()).enumerate() {
         let Some(point) = &features[result_index] else {
+            decision = crate::v2::Decision::default();
             continue;
         };
-        let Some(scored) = ensemble.score(&point.values, options.anomaly_threshold) else {
+        let decision_result = if let Some(v2) = &options.v2 {
+            decision.evaluate(
+                &ensemble.models,
+                &point.values,
+                v2,
+                options.anomaly_threshold,
+            )
+        } else {
+            ensemble
+                .score(&point.values, options.anomaly_threshold)
+                .map(|s| (s.score, s.anomaly))
+        };
+        let Some((score, anomaly)) = decision_result else {
             continue;
         };
-        scores[current_index] = scored.score;
+        scores[current_index] = score;
         validity[current_index] = ready;
-        if ready && scored.anomaly {
+        if ready && anomaly {
             anomalies[current_index] = 1.0;
         }
     }
@@ -518,7 +565,34 @@ pub fn force_link() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsod_core::{Detector, TimeSeriesInput};
+    use rsod_core::{DetectionReadiness, Detector, TimeSeriesInput};
+
+    #[test]
+    fn seasonal_revision_outside_local_window_invalidates_calibration() {
+        let options = KmeansOptions {
+            v2: Some(crate::V2Options {
+                profile: crate::Profile::Seasonal,
+                ..Default::default()
+            }),
+            ..replay_options()
+        };
+        assert_eq!(options.history_duration_ms(60000), 26 * 3600000);
+        let (ts, mut values) = replay_series(1800);
+        let anchor = 1800 * 60;
+        let mut archive = Archive::default();
+        for (change, trained) in [(false, 1), (false, 0), (true, 1)] {
+            if change {
+                values[330] += 10.;
+            }
+            let fit = fit_windows(&ts, &values, 60000, anchor, &options, None, &archive).unwrap();
+            assert_eq!(fit.trained, trained);
+            assert_eq!(
+                fit.ensemble,
+                train_ensemble(&ts, &values, 60000, anchor, &options, None).unwrap()
+            );
+            archive.publish(anchor, fit.input, fit.ids, &fit.ensemble.models);
+        }
+    }
 
     #[test]
     fn verified_incremental_matches_full_after_slide_backfill_and_context_change() {
@@ -695,6 +769,7 @@ mod tests {
             centers: [[0.; 6]; 2],
             min_distance: 0.,
             max_distance: 1.,
+            calibration: None,
         };
         let mut archive = Archive::default();
         assert!(archive.bytes() < MAX_SNAPSHOT_BYTES);
@@ -955,6 +1030,7 @@ mod tests {
             max_train_vectors: 1_440,
             max_iterations: 100,
             seed: 0x4b4d_4541_4e53,
+            v2: None,
             persist_model: false,
         }
     }

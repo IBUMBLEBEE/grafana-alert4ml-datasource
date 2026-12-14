@@ -70,6 +70,8 @@ impl OwnedTimeSeries {
 #[serde(rename_all = "snake_case")]
 pub enum DetectionReadiness {
     WarmingUp,
+    Preliminary,
+    PartialReady,
     Ready,
     Unavailable,
 }

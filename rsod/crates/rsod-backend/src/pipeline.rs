@@ -604,6 +604,10 @@ fn kmeans_training_hyper_params(hyper_params: &serde_json::Value) -> serde_json:
     let mut training_params = hyper_params.clone();
     if let serde_json::Value::Object(params) = &mut training_params {
         params.remove("anomalyThreshold");
+        params.remove("minModelsForAlert");
+        if let Some(serde_json::Value::Object(v2)) = params.get_mut("v2") {
+            v2.retain(|key, _| key == "profile");
+        }
     }
     training_params
 }

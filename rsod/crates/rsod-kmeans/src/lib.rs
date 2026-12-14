@@ -4,6 +4,8 @@ mod ensemble;
 mod features;
 mod model;
 mod storage;
+mod v2;
+pub use v2::{Calibration, Profile, Scoring, V2Options, Vote};
 
 pub use config::{KmeansOptions, FEATURE_CONTEXT_POINTS, FEATURE_WIDTH};
 pub use engine::{force_link, parse_kmeans_hyper_params, KmeansEngine};
