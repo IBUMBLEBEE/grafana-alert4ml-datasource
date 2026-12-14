@@ -115,7 +115,34 @@ export const DETECT_INTERVAL_OPTIONS: Array<SelectableValue<number>> = [
   { label: '15m', value: 900_000 },
 ];
 
+export interface KmeansV2Params {
+  profile: 'legacy' | 'balanced' | 'seasonal';
+  scoring: 'legacy' | 'percentile' | 'mad' | 'adaptive';
+  vote: 'unanimous' | 'majority' | 'quorum' | 'percentile' | 'weighted';
+  quorumPercent: number;
+  partialReady: boolean;
+  confirmPoints: number;
+  windowPoints: number;
+  recoveryPoints: number;
+  smoothing: number;
+  cusumLimit: number;
+}
+
+export const DEFAULT_KMEANS_V2: KmeansV2Params = {
+  profile: 'balanced',
+  scoring: 'percentile',
+  vote: 'quorum',
+  quorumPercent: 75,
+  partialReady: false,
+  confirmPoints: 1,
+  windowPoints: 1,
+  recoveryPoints: 1,
+  smoothing: 1,
+  cusumLimit: 0,
+};
+
 export interface KmeansParams {
+  v2?: Partial<KmeansV2Params>;
   trainWindowSecs?: number;
   retrainEverySecs?: number;
   maxModels?: number;

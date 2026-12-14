@@ -129,6 +129,13 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
 
   const historyDurationMs = historyTimeRange?.durationMs ?? DEFAULT_TIME_RANGE.durationMs;
 
+  const settings = { ...DEFAULT_KMEANS_PARAMS, ...(hyperParams as KmeansParams) };
+  const minimumHistoryMs =
+    1000 *
+    ((settings.trainWindowSecs ?? 21600) +
+      (settings.retrainEverySecs ?? 10800) * (settings.maxModels ?? 18) +
+      (settings.v2?.profile === 'seasonal' ? 86400 : 0));
+
   const historyTimeRangeOptions: Array<ComboboxOption<number>> = useMemo(() => {
     const presets = HISTORY_TIME_RANGE_OPTIONS.map((o) => ({
       label: o.label ?? String(o.value),
@@ -208,6 +215,12 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
           width={28}
         />
       </InlineField>
+      {detectType === Alert4MLDetectType.Kmeans && historyDurationMs < minimumHistoryMs && (
+        <div role="status">
+          K-means extends this history to {Number((minimumHistoryMs / 3600000).toFixed(2))} h for the selected training
+          windows, plus 8 context points.
+        </div>
+      )}
       <Stack gap={1} wrap="wrap" alignItems="center">
         <InlineField
           label="Detect Interval"

@@ -125,3 +125,12 @@ it('preserves saved Funnel targets and legacy output until an explicit change', 
   fireEvent.change(screen.getByLabelText('Output'), { target: { value: 'alert_signal' } });
   expect(last()).toMatchObject({ outputMode: 'alert_signal', showAnomalyPoints: false });
 });
+
+it('shows the extended lookback without replacing the saved history', () => {
+  const { last } = mount({
+    ...DEFAULT_ALERT4ML_QUERY,
+    hyperParams: { ...DEFAULT_KMEANS_PARAMS, v2: { profile: 'seasonal' } },
+  });
+  expect(screen.getByRole('status').textContent).toContain('84 h');
+  expect(last().historyTimeRange.durationMs).toBe(60 * 3600_000);
+});

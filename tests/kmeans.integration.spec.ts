@@ -160,6 +160,32 @@ test.describe('K-means end-to-end', () => {
     expect(after.upstream).toBeGreaterThan(before.upstream);
     expect(after.workers).toBeGreaterThan(before.workers);
 
+    // The short saved history must be extended for the two training windows.
+    const v2Response = await request.post('/api/ds/query', {
+      data: {
+        from: String(now - 30 * 60_000),
+        to: String(now),
+        queries: [
+          {
+            ...queryModel,
+            historyTimeRange: { durationMs: 60_000 },
+            hyperParams: {
+              ...queryModel.hyperParams,
+              minModelsForAlert: 2,
+              v2: { profile: 'balanced', scoring: 'adaptive', vote: 'quorum', quorumPercent: 75 },
+            },
+          },
+        ],
+      },
+    });
+    expect(v2Response.ok(), await v2Response.text()).toBeTruthy();
+    const v2Body = (await v2Response.json()) as typeof body;
+    expect(v2Body.results.A.error).toBeUndefined();
+    const v2Frames = v2Body.results.A.frames ?? [];
+    expect(v2Frames).toHaveLength(1);
+    expect(v2Frames[0].data.values[0]).toEqual(timestamps);
+    expect(v2Frames[0].data.values[1].some((v) => v === 0 || v === 1)).toBe(true);
+
     const noDataResponse = await request.post('/api/ds/query', {
       data: {
         from: String(now - 30 * 60_000),
