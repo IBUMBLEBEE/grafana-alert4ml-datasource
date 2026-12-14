@@ -1110,7 +1110,22 @@ mod tests {
     #[test]
     fn upstream_request_gate_has_the_documented_process_wide_capacity() {
         assert_eq!(MAX_CONCURRENT_UPSTREAM_REQUESTS, 4);
-        assert_eq!(UPSTREAM_REQUEST_LIMIT.available_permits(), 4);
+        // Other tests may be sending real HTTP requests. Wait for all four
+        // slots and check the limit while holding them, not at an idle instant.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _all = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    UPSTREAM_REQUEST_LIMIT.acquire_many(4),
+                )
+                .await
+                .expect("four upstream requests must fit")
+                .unwrap();
+                assert_eq!(UPSTREAM_REQUEST_LIMIT.available_permits(), 0);
+            });
     }
 
     #[test]
