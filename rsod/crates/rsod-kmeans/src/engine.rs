@@ -402,6 +402,72 @@ mod tests {
     use rsod_core::{Detector, TimeSeriesInput};
 
     #[test]
+    fn replay_sliding_ensemble_matches_full_retraining_only_for_unchanged_history() {
+        use std::time::{Duration, Instant};
+        let options = KmeansOptions::default();
+        let newest_only = KmeansOptions {
+            max_models: 1,
+            min_models_for_alert: 1,
+            ..options.clone()
+        };
+        let stride = options.retrain_every_secs;
+        for step in [60_i64, 300, 900] {
+            let first = options.history_duration_ms(step * 1000) / 1000;
+            let times: Vec<_> = (0..first + 9 * stride)
+                .step_by(step as usize)
+                .map(|t| t as f64)
+                .collect();
+            let values: Vec<_> = times
+                .iter()
+                .map(|t| (t / 900.).sin() + (t / 3600.).cos())
+                .collect();
+            let fit = |end, values: &[f64], config: &KmeansOptions| {
+                let until = (end / step) as usize;
+                let start = ((end - first) / step) as usize;
+                train_ensemble(
+                    &times[start..until],
+                    &values[start..until],
+                    step * 1000,
+                    end,
+                    config,
+                    None,
+                )
+                .unwrap()
+            };
+            let mut rolling = fit(first, &values, &options);
+            assert_eq!(rolling.models.len(), options.max_models);
+            let (mut full_time, mut incremental_time) = (Duration::ZERO, Duration::ZERO);
+            for shift in 1..=8 {
+                let anchor = first + shift * stride;
+                let start = Instant::now();
+                let expected = fit(anchor, &values, &options);
+                full_time += start.elapsed();
+                let start = Instant::now();
+                let mut newest = fit(anchor, &values, &newest_only);
+                rolling.models.pop();
+                newest.models.append(&mut rolling.models);
+                rolling = newest;
+                incremental_time += start.elapsed();
+                // Equality covers centroids, normalization extrema, window
+                // boundaries and the exact set of models used for voting.
+                assert_eq!(rolling, expected);
+            }
+            println!(
+                "step={step}s shifts=8 full_us={} incremental_us={}",
+                full_time.as_micros(),
+                incremental_time.as_micros()
+            );
+            // A backfill outside the newest window invalidates older members.
+            let end = first + 8 * stride;
+            let mut revised = values.clone();
+            revised[((end - 3 * stride) / step) as usize] += 100.;
+            let refitted = fit(end, &revised, &options);
+            assert_eq!(refitted.models[0], rolling.models[0]);
+            assert_ne!(refitted, rolling);
+        }
+    }
+
+    #[test]
     fn oversized_snapshot_is_not_retained() {
         let mut ensemble = KmeansEnsemble {
             version: 1,
