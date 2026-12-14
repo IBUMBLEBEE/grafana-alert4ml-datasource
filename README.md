@@ -23,7 +23,8 @@ Grafana supports a wide range of data sources, including Prometheus, MySQL, and 
 3. [Netdata-style K-means ensemble](docs/kmeans_algorithm.md)
 
 K-means rollout guidance: [migration and rollback](docs/kmeans-migration-guide.md) ·
-[replay and capacity validation](docs/kmeans-validation-and-capacity.md)
+[replay and capacity validation](docs/kmeans-validation-and-capacity.md) ·
+[optional V2 strategies and measured trade-offs](docs/kmeans-v2.md)
 
 ## Getting started
 

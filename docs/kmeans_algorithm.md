@@ -5,6 +5,12 @@ per-series, fixed-resolution ensemble inspired by Netdata's anomaly detector.
 The exact reference version and implementation differences are recorded in
 [netdata-kmeans-research.md](netdata-kmeans-research.md).
 
+The following describes the default profile. The [V2 guide](kmeans-v2.md)
+covers optional features, calibrated scores, voting and replay results.
+Both profiles validate training fingerprints and reuse unchanged windows.
+The backend raises short lookbacks to cover the configured training windows
+plus one alignment period. The seasonal profile adds one day.
+
 ## Data flow
 
 1. The saved `detectIntervalMs` defines the detection grid. The default is one
