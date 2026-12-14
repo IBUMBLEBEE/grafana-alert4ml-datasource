@@ -1,5 +1,7 @@
+mod drift;
 pub mod dynamics;
 mod engine;
+mod shift;
 
 use polars::datatypes::DataType;
 use polars::prelude::*;
@@ -120,6 +122,11 @@ pub fn baseline_detect(
     history_data: TimeSeriesInput<'_>,
     options: &BaselineOptions,
 ) -> rsod_core::Result<DetectionResult> {
+    if data.len() != data.values.len() || history_data.len() != history_data.values.len() {
+        return Err(RsodError::Validation(
+            "baseline timestamp/value length mismatch",
+        ));
+    }
     // Convert TimeSeriesInput to internal Polars DataFrames
     let df = input_to_dataframe(&data);
     let history_df = input_to_dataframe(&history_data);
@@ -217,9 +224,12 @@ fn dataframe_to_result(df: &DataFrame) -> rsod_core::Result<DetectionResult> {
 /// - options: Baseline options, including trend type
 ///
 /// Grouping strategy:
-/// - Daily: Group by weekday and hour, aggregate all historical data with the same weekday+hour
-/// - Weekly: Group by weekday and hour, same as Daily
+/// - Daily: Group by hour
+/// - Weekly: Group by weekday and hour
 /// - Monthly: Group by day of month and hour, aggregate all historical data with the same day of month+hour
+///
+/// Daily and weekly results also mark sustained weekly shifts when twelve
+/// weeks of matching history exist. Bounds remain pointwise statistics.
 pub fn calculate_dynamic_baseline(
     df: DataFrame,
     history_df: DataFrame,
@@ -292,6 +302,7 @@ pub fn calculate_dynamic_baseline(
         }
         lf.with_columns([slot])
     };
+    let mut shift = shift::WeeklyShift::from_history(&history_df, current_start_ms, options)?;
     let mut history_lazy = history_df
         .lazy()
         .with_columns([col(TIMESTAMP_COL)
@@ -371,11 +382,10 @@ pub fn calculate_dynamic_baseline(
             ])
     };
 
-    // Get standard deviation multiplier (prefer std_dev_multiplier, if not set then use confidence_level conversion)
-    let multiplier = options.std_dev_multiplier.unwrap_or(2.0);
+    let multiplier = options.std_dev_multiplier();
     let allow_negative = options.allow_negative_bounds.unwrap_or(false);
 
-    let result = current_stats
+    let joined = current_stats
         .join(
             history_baseline,
             {
@@ -396,60 +406,64 @@ pub fn calculate_dynamic_baseline(
             },
             JoinArgs::new(JoinType::Left),
         )
-        .with_columns([
-            // Calculate upper and lower bounds: ŷ ± multiplier * σ̂
-            // Where ŷ is Baseline_Value, multiplier is standard deviation multiplier (default 2.0), σ̂ is Custom_Standard_Deviation
-            // Upper bound = baseline + multiplier * σ, lower bound = baseline - multiplier * σ
-            {
-                let lower_bound_expr =
-                    col(BASELINE_VALUE_COL) - lit(multiplier) * col("Custom_Standard_Deviation");
-                // For non-negative metrics (such as error rate, request count), limit lower bound to not less than 0
-                // If allow_negative is true, do not limit
-                if allow_negative {
-                    lower_bound_expr.alias(LOWER_BOUND_COL)
-                } else {
-                    when(lower_bound_expr.clone().lt(lit(0.0)))
-                        .then(lit(0.0))
-                        .otherwise(lower_bound_expr)
-                        .alias(LOWER_BOUND_COL)
-                }
-            },
-            (col(BASELINE_VALUE_COL) + lit(multiplier) * col("Custom_Standard_Deviation"))
-                .alias(UPPER_BOUND_COL),
-        ])
-        .with_columns([
-            // Calculate anomaly flag: if current value exceeds upper/lower bounds, use original value (Current_Value), otherwise normal (NaN)
-            // Anomaly condition: Current_Value < LOWER_BOUND_COL or Current_Value > UPPER_BOUND_COL
-            // If any value is null (e.g., no matching historical baseline), mark as normal (NaN)
-            // NaN values are compatible with Golang math.NaN
-            when(
-                col("Current_Value")
-                    .is_not_null()
-                    .and(col(LOWER_BOUND_COL).is_not_null())
-                    .and(col(UPPER_BOUND_COL).is_not_null())
-                    .and(
-                        col("Current_Value")
-                            .lt(col(LOWER_BOUND_COL))
-                            .or(col("Current_Value").gt(col(UPPER_BOUND_COL))),
-                    ),
-            )
-            .then(col("Current_Value")) // Use original value when anomalous
-            .otherwise(lit(f64::NAN)) // Use NaN when normal (compatible with Golang math.NaN)
-            .cast(DataType::Float64)
-            .alias(ANOMALY_COL),
-        ])
-        .select([
-            col(TIMESTAMP_COL),      // Keep timestamp column
-            col(BASELINE_VALUE_COL), // Keep baseline value column
-            col(LOWER_BOUND_COL),    // Lower bound of confidence interval
-            col(UPPER_BOUND_COL),    // Upper bound of confidence interval
-            col(ANOMALY_COL), // Anomaly flag column (anomalous=original value, normal=NaN, compatible with Golang math.NaN)
-        ])
         .sort_by_exprs([col(TIMESTAMP_COL)], SortMultipleOptions::default())
         .collect()
         .map_err(baseline_error)?;
 
-    Ok(result)
+    let times = joined
+        .column(TIMESTAMP_COL)
+        .and_then(|c| c.i64())
+        .map_err(baseline_error)?;
+    let column = |name| {
+        joined
+            .column(name)
+            .and_then(|c| c.f64())
+            .map_err(baseline_error)
+    };
+    let observations = column("Current_Value")?;
+    let means = column(BASELINE_VALUE_COL)?;
+    let deviations = column("Custom_Standard_Deviation")?;
+    let mut drift = drift::Drift::default();
+    let mut centers = Vec::with_capacity(joined.height());
+    let mut lowers = Vec::with_capacity(joined.height());
+    let mut uppers = Vec::with_capacity(joined.height());
+    let mut markers = Vec::with_capacity(joined.height());
+    for i in 0..joined.height() {
+        let observed = observations.get(i).unwrap_or(f64::NAN);
+        let time = times.get(i);
+        let shifted = time.is_some_and(|t| shift.as_mut().is_some_and(|s| s.observe(t, observed)));
+        let center = match (time, means.get(i), deviations.get(i)) {
+            (Some(t), Some(m), Some(sd))
+                if matches!(options.trend_type, TrendType::Daily | TrendType::Weekly) =>
+            {
+                Some(drift.adjust(t, observed, m, sd))
+            }
+            (_, m, _) => m,
+        };
+        let bounds = center.zip(deviations.get(i)).map(|(mean, sd)| {
+            let lower = mean - multiplier * sd;
+            (
+                if allow_negative { lower } else { lower.max(0.) },
+                mean + multiplier * sd,
+            )
+        });
+        let anomaly = bounds.is_some_and(|(lo, hi)| shifted || observed < lo || observed > hi);
+        centers.push(center);
+        lowers.push(bounds.map(|b| b.0));
+        uppers.push(bounds.map(|b| b.1));
+        markers.push(if anomaly { observed } else { f64::NAN });
+    }
+    DataFrame::new(vec![
+        joined
+            .column(TIMESTAMP_COL)
+            .map_err(baseline_error)?
+            .clone(),
+        Column::new(BASELINE_VALUE_COL.into(), centers),
+        Column::new(LOWER_BOUND_COL.into(), lowers),
+        Column::new(UPPER_BOUND_COL.into(), uppers),
+        Column::new(ANOMALY_COL.into(), markers),
+    ])
+    .map_err(baseline_error)
 }
 
 fn baseline_error(source: polars::error::PolarsError) -> RsodError {

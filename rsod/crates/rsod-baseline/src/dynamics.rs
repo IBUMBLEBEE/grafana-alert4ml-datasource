@@ -26,7 +26,10 @@
 //!    Window defaults to 15 minutes on each side of the hour (`transition_minutes`);
 //!    set to `0` to disable.
 //!
-//! 5. **Bounds** — `upper = mean + k·σ`, `lower = max(0, mean − k·σ)`.
+//! 5. Daily and weekly profiles can recenter after two weeks of consistent
+//!    drift. Only previous UTC days with all hours represented contribute.
+//!
+//! 6. **Bounds** — `upper = mean + k·σ`, `lower = max(0, mean − k·σ)`.
 
 use std::collections::HashMap;
 
@@ -452,6 +455,7 @@ pub fn dynamics_detect(
     let mut upper_bound = Vec::with_capacity(n_rows);
     let mut lower_bound = Vec::with_capacity(n_rows);
 
+    let mut drift = crate::drift::Drift::default();
     for i in 0..n_rows {
         let ts_ms = ts_col.get(i).unwrap_or(0);
         timestamps.push(ts_ms);
@@ -473,6 +477,11 @@ pub fn dynamics_detect(
             }
         };
 
+        let baseline = if matches!(config.trend, Trend::Daily | Trend::Weekly) {
+            drift.adjust(ts_ms, cur, baseline, std)
+        } else {
+            baseline
+        };
         let upper = baseline + multiplier * std;
         let lower = (baseline - multiplier * std).max(0.0);
         values.push(baseline);
