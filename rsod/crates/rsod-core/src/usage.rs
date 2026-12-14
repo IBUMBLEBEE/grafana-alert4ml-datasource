@@ -16,6 +16,11 @@ impl ModelUsage {
         self.reused.fetch_add(1, Relaxed);
     }
 
+    pub fn record_batch(&self, trained: usize, reused: usize) {
+        self.trained.fetch_add(trained as u64, Relaxed);
+        self.reused.fetch_add(reused as u64, Relaxed);
+    }
+
     pub fn counts(&self) -> (u64, u64) {
         (self.trained.load(Relaxed), self.reused.load(Relaxed))
     }

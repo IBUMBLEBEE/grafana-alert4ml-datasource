@@ -14,3 +14,7 @@ pub use model::KmeansModel;
 /// Completed training runs and successfully reused models.
 pub static MODEL_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
     std::sync::LazyLock::new(Default::default);
+
+/// Window-level work, including partially reused ensembles.
+pub static WINDOW_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
+    std::sync::LazyLock::new(Default::default);

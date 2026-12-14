@@ -12,7 +12,7 @@ use crate::config::{KmeansOptions, FEATURE_CONTEXT_POINTS};
 use crate::ensemble::KmeansEnsemble;
 use crate::features::{build_features, FeaturePoint, FeatureVector};
 use crate::model::KmeansModel;
-use crate::storage::{load_ensemble, save_ensemble};
+use crate::storage::{Archive, Fingerprint};
 
 const MODEL_VERSION: u32 = 1;
 const DEFAULT_DETECT_INTERVAL_MS: i64 = 60_000;
@@ -22,11 +22,7 @@ const PROCESS_MODEL_CACHE_CAPACITY: usize = 1024;
 // retained snapshot payload at 16 MiB without locking other in-flight slots.
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
 
-fn cacheable(ensemble: &KmeansEnsemble) -> bool {
-    size_of::<KmeansEnsemble>() + size_of_val(ensemble.models.as_slice()) <= MAX_SNAPSHOT_BYTES
-}
-
-type ModelSlot = Arc<Mutex<Option<KmeansEnsemble>>>;
+type ModelSlot = Arc<Mutex<Option<Archive>>>;
 
 #[derive(Default)]
 struct ProcessModelCache {
@@ -59,11 +55,11 @@ fn model_cache() -> &'static Mutex<ProcessModelCache> {
     CACHE.get_or_init(|| Mutex::new(ProcessModelCache::default()))
 }
 
-fn model_slot(scope: &str, uuid: &str, anchor: i64) -> Option<ModelSlot> {
+fn model_slot(scope: &str, uuid: &str) -> Option<ModelSlot> {
     if uuid.is_empty() {
         return None;
     }
-    let key = format!("{}:{scope}:{uuid}:{anchor}", scope.len());
+    let key = format!("{}:{scope}:{uuid}", scope.len());
     let mut cache = model_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.slot(key, PROCESS_MODEL_CACHE_CAPACITY)
 }
@@ -108,10 +104,40 @@ fn expected_anchor(current_start: f64, retrain_every_secs: i64) -> i64 {
     start.div_euclid(retrain_every_secs) * retrain_every_secs
 }
 
-fn persisted_matches(ensemble: &KmeansEnsemble, interval_ms: i64, anchor: i64) -> bool {
-    ensemble.version == MODEL_VERSION
-        && ensemble.interval_ms == interval_ms
-        && ensemble.models.first().map(|m| m.window_end) == Some(anchor)
+fn training_hash(options: &KmeansOptions, interval_ms: i64) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"rsod-kmeans:features-v1:fit-v1");
+    for number in [
+        interval_ms as u64,
+        options.train_window_secs as u64,
+        options.max_iterations as u64,
+        options.seed,
+        options.min_train_vectors as u64,
+        options.max_train_vectors as u64,
+    ] {
+        hash.update(&number.to_le_bytes());
+    }
+    hash
+}
+
+fn window_hash(
+    base: &blake3::Hasher,
+    end: i64,
+    points: &[&FeaturePoint],
+    times: &[f64],
+    values: &[f64],
+) -> Fingerprint {
+    let mut hash = base.clone();
+    hash.update(&end.to_le_bytes());
+    // Cover original observations as well as the eight causal samples
+    // preceding the first usable feature. Never hash an unrelated future row.
+    let first = points[0].source_index - FEATURE_CONTEXT_POINTS;
+    let last = points[points.len() - 1].source_index;
+    for i in first..=last {
+        hash.update(&times[i].to_bits().to_le_bytes());
+        hash.update(&values[i].to_bits().to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
 }
 
 struct TrainingIndex<'a> {
@@ -169,6 +195,7 @@ fn deterministic_sample(points: &[&FeaturePoint], limit: usize, vectors: &mut Ve
     }
 }
 
+#[cfg(test)]
 fn train_ensemble(
     history_timestamps: &[f64],
     history_values: &[f64],
@@ -177,13 +204,68 @@ fn train_ensemble(
     options: &KmeansOptions,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> rsod_core::Result<KmeansEnsemble> {
+    Ok(fit_windows(
+        history_timestamps,
+        history_values,
+        interval_ms,
+        anchor,
+        options,
+        cancelled,
+        &Archive::default(),
+    )?
+    .ensemble)
+}
+
+struct Fit {
+    ensemble: KmeansEnsemble,
+    input: Fingerprint,
+    ids: Vec<Fingerprint>,
+    trained: usize,
+}
+
+fn fit_windows(
+    history_timestamps: &[f64],
+    history_values: &[f64],
+    interval_ms: i64,
+    anchor: i64,
+    options: &KmeansOptions,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    archive: &Archive,
+) -> rsod_core::Result<Fit> {
     if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err(RsodError::Cancelled);
+    }
+    if history_timestamps.len() != history_values.len() {
+        return Err(RsodError::Validation("K-means history lengths differ"));
+    }
+    let base = training_hash(options, interval_ms);
+    let mut all = base.clone();
+    all.update(&options.retrain_every_secs.to_le_bytes());
+    all.update(&(options.max_models as u64).to_le_bytes());
+    for (&ts, &value) in history_timestamps.iter().zip(history_values) {
+        all.update(&ts.to_le_bytes());
+        all.update(&value.to_le_bytes());
+    }
+    let input = *all.finalize().as_bytes();
+    if let Some((ids, models)) = archive.exact(anchor, input) {
+        return Ok(Fit {
+            input,
+            ids,
+            trained: 0,
+            ensemble: KmeansEnsemble {
+                version: MODEL_VERSION,
+                interval_ms,
+                models,
+            },
+        });
     }
     let features = build_features(history_timestamps, history_values, interval_ms)?;
     let index = TrainingIndex::new(&features);
     let mut vectors = Vec::new();
     let mut models = Vec::new();
+    let mut ids = Vec::new();
+    let mut trained = 0;
+
     let expected_vectors =
         (options.train_window_secs as u64 * 1000).div_ceil(interval_ms as u64) as usize;
     for offset in 0..options.max_models {
@@ -212,6 +294,19 @@ fn train_ensemble(
         if points.len() < required_vectors || coverage < MIN_TRAIN_COVERAGE {
             continue;
         }
+        let id = window_hash(
+            &base,
+            window_end,
+            &points,
+            history_timestamps,
+            history_values,
+        );
+        ids.push(id);
+        if let Some(model) = archive.find(&id) {
+            models.push(model.clone());
+            continue;
+        }
+        trained += 1;
         deterministic_sample(&points, options.max_train_vectors, &mut vectors);
         models.push(KmeansModel::train_with_cancel(
             &vectors,
@@ -222,10 +317,15 @@ fn train_ensemble(
             cancelled,
         )?);
     }
-    Ok(KmeansEnsemble {
-        version: MODEL_VERSION,
-        interval_ms,
-        models,
+    Ok(Fit {
+        input,
+        ids,
+        trained,
+        ensemble: KmeansEnsemble {
+            version: MODEL_VERSION,
+            interval_ms,
+            models,
+        },
     })
 }
 
@@ -243,69 +343,54 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
     }
     let anchor = expected_anchor(req.current.timestamps[0], options.retrain_every_secs);
     let cancelled = req.cancelled.as_deref();
-    let train_or_load = || -> rsod_core::Result<KmeansEnsemble> {
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(RsodError::Cancelled);
-        }
-        let storage = req.storage.filter(|_| options.persist_model);
-        if let Some(saved) = storage
-            .and_then(|db| load_ensemble(db, &req.uuid, anchor))
-            .filter(|saved| persisted_matches(saved, req.interval_ms, anchor))
-        {
-            crate::MODEL_USAGE.record_reuse();
-            return Ok(saved);
-        }
+    let storage = req
+        .storage
+        .filter(|_| options.persist_model && !req.uuid.is_empty());
+    let scope = req.storage.map_or("", |db| db.namespace());
+    let slot = model_slot(scope, &req.uuid);
+    let mut guard = slot
+        .as_ref()
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+    if req.is_cancelled() {
+        return Err(RsodError::Cancelled);
+    }
+    let mut local = None;
+    let state = guard.as_deref_mut().unwrap_or(&mut local);
+    let archive = state.get_or_insert_with(|| {
+        storage
+            .and_then(|db| Archive::load(db, &req.uuid))
+            .unwrap_or_default()
+    });
+    let fit = fit_windows(
+        req.history.timestamps,
+        req.history.values,
+        req.interval_ms,
+        anchor,
+        options,
+        cancelled,
+        archive,
+    )?;
+    if req.is_cancelled() {
+        return Err(RsodError::Cancelled);
+    }
+    let ensemble = fit.ensemble;
+    crate::WINDOW_USAGE.record_batch(fit.trained, ensemble.models.len() - fit.trained);
+    if fit.trained > 0 {
         #[cfg(test)]
         record_training(&req.uuid, anchor);
-        let ensemble = train_ensemble(
-            req.history.timestamps,
-            req.history.values,
-            req.interval_ms,
-            anchor,
-            options,
-            cancelled,
-        )?;
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(RsodError::Cancelled);
+        crate::MODEL_USAGE.record_training();
+    } else if !ensemble.models.is_empty() {
+        crate::MODEL_USAGE.record_reuse();
+    }
+    if archive.publish(anchor, fit.input, fit.ids, &ensemble.models) {
+        if let Some(db) = storage {
+            archive.save(db, &req.uuid);
         }
-        if !ensemble.models.is_empty() {
-            crate::MODEL_USAGE.record_training();
-        }
-        if let Some(db) = storage.filter(|_| !ensemble.models.is_empty()) {
-            // Storage outages degrade to the bounded in-process snapshot; a
-            // fully trained model remains usable for this process and no
-            // partial durable blob is published.
-            let _ = save_ensemble(db, &req.uuid, anchor, &ensemble);
-        }
-        Ok(ensemble)
-    };
-
-    // A slot is keyed by model identity + aligned retraining anchor. Holding
-    // its lock across load/train/publish makes concurrent identical queries
-    // single-flight. The second waiter reuses the complete in-process
-    // snapshot even when durable persistence is disabled.
-    let scope = req.storage.map_or("", |db| db.namespace());
-    let mut ensemble = if let Some(slot) = model_slot(scope, &req.uuid, anchor) {
-        let mut snapshot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if req.is_cancelled() {
-            return Err(RsodError::Cancelled);
-        }
-        if let Some(cached) = snapshot
-            .as_ref()
-            .filter(|cached| persisted_matches(cached, req.interval_ms, anchor))
-        {
-            crate::MODEL_USAGE.record_reuse();
-            cached.clone()
-        } else {
-            let trained = train_or_load()?;
-            *snapshot = cacheable(&trained).then(|| trained.clone());
-            trained
-        }
-    } else {
-        train_or_load()?
-    };
-    ensemble.models.sort_by_key(|model| -model.window_end);
-    ensemble.models.truncate(options.max_models);
+    }
+    if archive.bytes() > MAX_SNAPSHOT_BYTES {
+        *state = None;
+    }
+    drop(guard);
     let active_models = ensemble.models.len();
     let ready = active_models >= options.min_models_for_alert;
     let readiness = if ready {
@@ -436,6 +521,66 @@ mod tests {
     use rsod_core::{Detector, TimeSeriesInput};
 
     #[test]
+    fn verified_incremental_matches_full_after_slide_backfill_and_context_change() {
+        let options = KmeansOptions::default();
+        let (ts, values) = replay_series(4000);
+        let mut archive = Archive::default();
+        let mut check = |end: usize, values: &[f64], expected: usize| {
+            let anchor = end as i64 * 60;
+            let start = end - 3600;
+            let times = &ts[start..end];
+            let vals = &values[start..end];
+            let fit = fit_windows(times, vals, 60000, anchor, &options, None, &archive).unwrap();
+            let full = train_ensemble(times, vals, 60000, anchor, &options, None).unwrap();
+            assert_eq!(fit.ensemble, full);
+            assert_eq!(fit.trained, expected);
+            archive.publish(anchor, fit.input, fit.ids, &fit.ensemble.models);
+        };
+        check(3600, &values, 18);
+        check(3600, &values, 0);
+        check(3780, &values, 1);
+        let mut revised = values;
+        revised[3780 - 9 * 60 - 1] += 10.;
+        check(3780, &revised, 3); // two overlapping windows and one preceding context
+        revised[3780 - 57 * 60 - 1] += 30.;
+        check(3780, &revised, 1);
+        check(3780, &revised, 0);
+    }
+
+    #[test]
+    fn partial_snapshot_does_not_freeze_readiness_or_survive_changed_training_params() {
+        let db = rsod_storage::Storage::new("revision".into(), None);
+        let (ts, values) = replay_series(3601);
+        let run = |start: usize, seed: u64, threshold: u8| {
+            KmeansEngine
+                .detect(&DetectRequest {
+                    history: TimeSeriesInput::new(&ts[start..3600], &values[start..3600]),
+                    current: TimeSeriesInput::new(&ts[3600..], &values[3600..]),
+                    storage: Some(&db),
+                    uuid: "revision".into(),
+                    interval_ms: 60000,
+                    cancelled: None,
+                    hyper_params: serde_json::json!({"seed":seed,"anomalyThreshold":threshold}),
+                })
+                .unwrap()
+                .result
+                .diagnostics
+                .unwrap()
+                .readiness
+        };
+        assert_eq!(run(2500, 1, 99), DetectionReadiness::WarmingUp);
+        assert_eq!(run(0, 1, 99), DetectionReadiness::Ready);
+        let remove = || {
+            *model_slot("revision", "revision").unwrap().lock().unwrap() = None;
+        };
+        remove();
+        assert_eq!(run(0, 1, 95), DetectionReadiness::Ready);
+        assert_eq!(training_count("revision", 216000), 2);
+        run(0, 2, 95);
+        assert_eq!(training_count("revision", 216000), 3);
+    }
+
+    #[test]
     fn replay_sliding_ensemble_matches_full_retraining_only_for_unchanged_history() {
         use std::time::{Duration, Instant};
         let options = KmeansOptions::default();
@@ -544,23 +689,22 @@ mod tests {
 
     #[test]
     fn oversized_snapshot_is_not_retained() {
-        let mut ensemble = KmeansEnsemble {
-            version: 1,
-            interval_ms: 60000,
-            models: Vec::new(),
+        let model = KmeansModel {
+            window_start: 0,
+            window_end: 60,
+            centers: [[0.; 6]; 2],
+            min_distance: 0.,
+            max_distance: 1.,
         };
-        assert!(cacheable(&ensemble));
-        ensemble.models = vec![
-            KmeansModel {
-                window_start: 0,
-                window_end: 1,
-                centers: [[0.0; 6]; 2],
-                min_distance: 0.0,
-                max_distance: 1.0,
-            };
-            MAX_SNAPSHOT_BYTES / size_of::<KmeansModel>() + 1
-        ];
-        assert!(!cacheable(&ensemble));
+        let mut archive = Archive::default();
+        assert!(archive.bytes() < MAX_SNAPSHOT_BYTES);
+        archive.publish(
+            60,
+            [0; 32],
+            (0..150u8).map(|i| [i; 32]).collect(),
+            &vec![model; 150],
+        );
+        assert!(archive.bytes() > MAX_SNAPSHOT_BYTES);
     }
 
     #[test]
@@ -583,12 +727,12 @@ mod tests {
 
     #[test]
     fn model_cache_is_scoped_even_when_training_keys_match() {
-        let a = super::model_slot("org-a", "cpu", 1).unwrap();
-        let b = super::model_slot("org-b", "cpu", 1).unwrap();
+        let a = super::model_slot("org-a", "cpu").unwrap();
+        let b = super::model_slot("org-b", "cpu").unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &b));
         assert!(std::sync::Arc::ptr_eq(
             &a,
-            &super::model_slot("org-a", "cpu", 1).unwrap()
+            &super::model_slot("org-a", "cpu").unwrap()
         ));
     }
 

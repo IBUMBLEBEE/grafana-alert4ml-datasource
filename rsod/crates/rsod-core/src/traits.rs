@@ -30,6 +30,11 @@ pub trait ModelStorage: Send + Sync + std::fmt::Debug {
     /// Returns `Ok(None)` if no model with the given uuid exists.
     fn load(&self, uuid: &str) -> Result<Option<Vec<u8>>>;
 
+    /// Backends may enforce the limit before transferring bytes.
+    fn load_limited(&self, uuid: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self.load(uuid)?.filter(|bytes| bytes.len() <= limit))
+    }
+
     /// Delete a model by its unique identifier.
     fn delete(&self, uuid: &str) -> Result<()>;
 

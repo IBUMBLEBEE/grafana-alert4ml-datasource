@@ -103,12 +103,13 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
     let usage = IntCounterVec::new(
         Opts::new(
             "alert4ml_models_total",
-            "Nonempty training runs and model reuse events.",
+            "Training runs and reuse events, including individual K-means windows.",
         ),
         &["algorithm", "event"],
     )?;
     for (name, counts) in [
         ("kmeans", rsod_kmeans::MODEL_USAGE.counts()),
+        ("kmeans_window", rsod_kmeans::WINDOW_USAGE.counts()),
         ("forecast", rsod_forecaster::MODEL_USAGE.counts()),
     ] {
         usage.with_label_values(&[name, "trained"]).inc_by(counts.0);

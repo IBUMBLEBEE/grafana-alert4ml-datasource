@@ -6,6 +6,8 @@ publish = false
 description = "Fixed-resolution K-means ensemble anomaly detection"
 
 [dependencies]
+blake3 = "1"
+bincode.workspace = true
 hashlink = "0.10"
 rsod-core.workspace = true
 serde.workspace = true

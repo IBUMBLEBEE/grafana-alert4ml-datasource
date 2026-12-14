@@ -170,6 +170,9 @@ impl ModelStorage for Storage {
     fn load(&self, uuid: &str) -> Result<Output> {
         self.load_bounded(uuid, usize::MAX)
     }
+    fn load_limited(&self, uuid: &str, limit: usize) -> Result<Output> {
+        self.load_bounded(uuid, limit)
+    }
     fn delete(&self, uuid: &str) -> Result<()> {
         self.execute(uuid, Operation::Delete).map(drop)
     }
