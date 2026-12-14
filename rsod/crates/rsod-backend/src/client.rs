@@ -166,10 +166,19 @@ impl GrafanaClient {
             .send()
             .await
             .map_err(http_error)?;
-        checked_response(response)?
-            .json::<UpstreamResponse>()
-            .await
-            .map_err(http_error)?
+        let mut response = checked_response(response)?;
+        let mut memory = crate::query_memory::Reservation::new(0)?;
+        let mut bytes = Vec::new();
+        // Content-Length can be absent or refer to compressed bytes.
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            memory.resize(bytes.len().saturating_add(chunk.len()))?;
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<UpstreamResponse>(&bytes)
+            .classify(
+                ErrorKind::Upstream { status: None },
+                "decode Grafana response",
+            )?
             .into_checked()
     }
 

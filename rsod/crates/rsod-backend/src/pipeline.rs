@@ -23,6 +23,7 @@ use crate::detection_query_plan::MAX_RAW_POINTS_PER_QUERY;
 use crate::display_aggregation::aggregate_detection_for_display;
 use crate::frame_ops::{extract_timeseries, extract_timeseries_preserve_missing};
 use crate::history_cache;
+use crate::query_memory::Reservation;
 use crate::render::render_detection;
 use crate::tools::{
     build_targets_with_interval, effective_detect_interval_with_default,
@@ -225,6 +226,7 @@ async fn process_regular_query(
     let rsp = history_cache::get_or_fetch(client, &body)
         .await
         .context("datasource query")?;
+    let memory = Reservation::new(history_cache::response_bytes(&rsp))?;
 
     let wait = crate::metrics::WORKER_WAIT.start_timer();
     let permit = REGULAR_WORKERS
@@ -238,6 +240,7 @@ async fn process_regular_query(
     let cancelled = guard.flag();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _memory = memory;
         let mut frames_out: Vec<Frame> = Vec::new();
         for (resp_ref_id, data_response) in rsp.results {
             if data_response.frames.is_empty() {
@@ -389,9 +392,12 @@ async fn process_history_current_dual_query(
         .context("detection history query")?;
     // Current window stays uncached — it must track the live panel range.
     let history_points = history_cache::check_points(&hist_rsp, 0)?;
+    let history_bytes = history_cache::response_bytes(&hist_rsp);
+    let mut memory = Reservation::new(history_bytes)?;
     let mut cur_rsp = history_cache::fetch_uncached(history_points, client, &current_body)
         .await
         .context("detection current query")?;
+    memory.resize(history_bytes.saturating_add(history_cache::response_bytes(&cur_rsp)))?;
 
     let hist_frames = hist_rsp
         .results

@@ -50,7 +50,7 @@ static PERSIST_WORKERS: Semaphore = Semaphore::const_new(2);
 /// Estimate retained frame payloads without encoding the time series. The SDK
 /// supports fixed-width fields up to 8 bytes and variable-width UTF-8. Charge
 /// 8 bytes plus validity per row, plus UTF-8 bytes and serialized metadata.
-fn response_bytes(response: &GrafanaQueryDataResponse) -> usize {
+pub(crate) fn response_bytes(response: &GrafanaQueryDataResponse) -> usize {
     use grafana_plugin_sdk::arrow2::array::Utf8Array;
     use std::mem::size_of_val;
     let mut total = size_of::<CacheEntry>() + size_of_val(response);
@@ -607,7 +607,9 @@ pub async fn fetch_uncached(
 ) -> rsod_core::Result<GrafanaQueryDataResponse> {
     let ranges = chunk_ranges(body);
     let mut merged: Option<GrafanaQueryDataResponse> = None;
-    for (from, to) in ranges {
+    let mut memory = crate::query_memory::Reservation::new(0)?;
+    let end = ranges.len();
+    for (i, (from, to)) in ranges.into_iter().enumerate() {
         let chunk = body_for_time_range(body, from, to)?;
         let response = query_upstream(client, &chunk).await?;
         check_points(&response, 0)?;
@@ -616,6 +618,9 @@ pub async fn fetch_uncached(
             None => response,
         };
         check_points(&combined, previous)?;
+        if i + 1 < end {
+            memory.resize(response_bytes(&combined))?;
+        }
         merged = Some(combined);
     }
     Ok(merged.unwrap_or(GrafanaQueryDataResponse {
@@ -724,6 +729,7 @@ async fn load_history(
                     "upstream history cache sliding extend right"
                 );
                 let reused = trim_response(&cached_rsp, req_from, cached_to)?;
+                let _memory = crate::query_memory::Reservation::new(response_bytes(&reused))?;
                 let gap_body = body_for_time_range(body, cached_to, req_to)?;
                 let gap_rsp = fetch_for_mode(client, &gap_body, chunked).await?;
                 let merged = merge_responses(&reused, &gap_rsp)?;
@@ -738,6 +744,7 @@ async fn load_history(
                     "upstream history cache sliding extend left"
                 );
                 let reused = trim_response(&cached_rsp, cached_from, req_to)?;
+                let _memory = crate::query_memory::Reservation::new(response_bytes(&reused))?;
                 let gap_body = body_for_time_range(body, req_from, cached_from)?;
                 let gap_rsp = fetch_for_mode(client, &gap_body, chunked).await?;
                 let merged = merge_responses(&gap_rsp, &reused)?;
@@ -754,6 +761,7 @@ async fn load_history(
                     "upstream history cache sliding extend both"
                 );
                 let reused = trim_response(&cached_rsp, cached_from, cached_to)?;
+                let _memory = crate::query_memory::Reservation::new(response_bytes(&reused))?;
                 let left_body = body_for_time_range(body, req_from, cached_from)?;
                 let right_body = body_for_time_range(body, cached_to, req_to)?;
                 let (left_rsp, right_rsp) = tokio::try_join!(

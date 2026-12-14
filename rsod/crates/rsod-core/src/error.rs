@@ -7,6 +7,7 @@ pub enum ErrorKind {
     InvalidConfig,
     InvalidData,
     BudgetExceeded,
+    QueryMemoryBusy,
     Upstream { status: Option<u16> },
     Timeout,
     Cancelled,
@@ -59,6 +60,9 @@ pub enum RsodError {
 
     #[error("BudgetExceeded: {0}")]
     BudgetExceeded(String),
+
+    #[error("query memory is busy")]
+    QueryMemoryBusy,
 
     #[error("upstream {message}")]
     Upstream {
@@ -152,6 +156,7 @@ impl RsodError {
             Self::Storage(_) => ErrorKind::Storage,
             Self::Detection(_) => ErrorKind::Detection,
             Self::Cancelled => ErrorKind::Cancelled,
+            Self::QueryMemoryBusy => ErrorKind::QueryMemoryBusy,
             Self::BudgetExceeded(_) => ErrorKind::BudgetExceeded,
             Self::Upstream { status, .. } => ErrorKind::Upstream { status: *status },
             Self::Panic(_) => ErrorKind::Panic,

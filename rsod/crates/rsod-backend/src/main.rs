@@ -19,6 +19,7 @@ mod instances;
 mod metrics;
 mod pipeline;
 mod plugin;
+mod query_memory;
 mod render;
 mod tools;
 mod uuid_util;

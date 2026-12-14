@@ -69,6 +69,11 @@ pub(crate) fn public_error(error: &RsodError) -> PublicError {
             "Check the time series fields, range and missing samples",
             Status::ValidationFailed,
         ),
+        QueryMemoryBusy => (
+            "QUERY_MEMORY_BUSY",
+            "Query memory is busy. Retry later or reduce query concurrency",
+            Status::TooManyRequests,
+        ),
         BudgetExceeded => (
             "BUDGET_EXCEEDED",
             "Shorten the time range or increase detectIntervalMs",
@@ -183,6 +188,9 @@ mod tests {
 
     #[test]
     fn maps_validation_limits_and_cancellation_without_matching_text() {
+        let busy = public_error(&RsodError::QueryMemoryBusy);
+        assert!(matches!(busy.status, Status::TooManyRequests));
+        assert_eq!(busy.code, "QUERY_MEMORY_BUSY");
         assert!(matches!(
             public_error(&RsodError::Validation("bad target")).status,
             Status::BadRequest

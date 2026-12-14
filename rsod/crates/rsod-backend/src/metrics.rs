@@ -37,6 +37,13 @@ pub static UPSTREAM_WAIT: LazyLock<Histogram> = LazyLock::new(|| {
     )
 });
 
+pub static MEMORY_BUSY: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "alert4ml_query_memory_busy_total",
+        "Queries rejected by shared memory admission.",
+    )
+    .unwrap()
+});
 pub static QUERY_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::new("alert4ml_query_errors_total", "Failed Grafana queries.").unwrap()
 });
@@ -107,12 +114,19 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
         usage.with_label_values(&[name, "trained"]).inc_by(counts.0);
         usage.with_label_values(&[name, "reused"]).inc_by(counts.1);
     }
-    let collectors: [&dyn Collector; 10] = [
+    let memory = IntGauge::new(
+        "alert4ml_query_memory_bytes",
+        "Estimated bytes reserved for HTTP buffers and in-flight query inputs.",
+    )?;
+    memory.set(crate::query_memory::used() as i64);
+    let collectors: [&dyn Collector; 12] = [
         &*QUERY,
         &*UPSTREAM,
         &*WORKER_WAIT,
         &*UPSTREAM_WAIT,
         &*QUERY_ERRORS,
+        &*MEMORY_BUSY,
+        &memory,
         &*UPSTREAM_ERRORS,
         &*CACHE,
         &*READINESS,
@@ -142,6 +156,8 @@ mod tests {
             let text = String::from_utf8(encode().unwrap()).unwrap();
             assert!(text.contains("# TYPE alert4ml_query_duration_seconds histogram"));
             assert!(text.contains("alert4ml_history_cache_bytes "));
+            assert!(text.contains("alert4ml_query_memory_bytes "));
+            assert!(text.contains("alert4ml_query_memory_busy_total "));
             assert!(text.contains("alert4ml_models_total{algorithm=\"forecast\",event=\"reused\"}"));
             assert!(text.contains("alert4ml_kmeans_series_total{state=\"warming_up\"}"));
             assert!(text.contains("alert4ml_history_lookups_total{result=\"partial\"}"));

@@ -71,7 +71,12 @@ impl backend::DataService for PluginService {
                                 .map_err(|e| QueryError::new(ref_id.clone(), e))?;
                             crate::pipeline::process_query(&client, query)
                                 .await
-                                .map_err(|source| QueryError::new(ref_id, source))
+                                .map_err(|source| {
+                                    if source.kind() == rsod_core::ErrorKind::QueryMemoryBusy {
+                                        crate::metrics::MEMORY_BUSY.inc();
+                                    }
+                                    QueryError::new(ref_id, source)
+                                })
                         }
                         .await;
                         if response.is_err() {
