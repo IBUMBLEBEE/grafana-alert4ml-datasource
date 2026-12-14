@@ -161,218 +161,65 @@ fn extract_time_features(timestamp: f64) -> Vec<f64> {
         features.push(dom_rad.cos());
     } else {
         // If timestamp is invalid, fill with zeros
-        for _ in 0..14 {
-            features.push(0.0);
-        }
+        features.resize(14, 0.0);
     }
 
     features
 }
 
-/// Calculate moving average
-///
-/// # Arguments
-/// * `data` - Data sequence
-/// * `window_size` - Window size
-///
-/// # Returns
-/// Moving average sequence, same length as input data
-/// - For the first window_size-1 points, use cumulative average (all data from start to current point)
-/// - For subsequent points, use fixed window size moving average
-fn moving_average(data: &[f64], window_size: usize) -> Vec<f64> {
-    if data.is_empty() || window_size == 0 {
-        return vec![];
-    }
-    let mut result = Vec::with_capacity(data.len());
-
-    for i in 0..data.len() {
-        if window_size == 1 {
-            // When window size is 1, directly use current value
-            result.push(data[i]);
-        } else if i < window_size - 1 {
-            // For the first window_size-1 points, use cumulative average
-            let avg = data[0..=i].iter().sum::<f64>() / (i + 1) as f64;
-            result.push(avg);
-        } else {
-            // For subsequent points, use fixed window size moving average
-            // Ensure i >= window_size - 1, so i + 1 >= window_size, therefore i - window_size + 1 >= 0
-            let start_idx = i + 1 - window_size; // Equivalent to i - window_size + 1, but safer
-            let avg = data[start_idx..=i].iter().sum::<f64>() / window_size as f64;
-            result.push(avg);
-        }
-    }
-
-    result
-}
-
-/// Calculate moving standard deviation
-///
-/// # Arguments
-/// * `data` - Data sequence
-/// * `window_size` - Window size
-///
-/// # Returns
-/// Moving standard deviation sequence, same length as input data
-/// - For the first window_size-1 points, use cumulative standard deviation (all data from start to current point)
-/// - For subsequent points, use fixed window size moving standard deviation
-fn moving_std(data: &[f64], window_size: usize) -> Vec<f64> {
-    if data.is_empty() || window_size == 0 {
-        return vec![];
-    }
-    let mut result = Vec::with_capacity(data.len());
-
-    for i in 0..data.len() {
-        if window_size == 1 {
-            // When window size is 1, standard deviation is 0
-            result.push(0.0);
-        } else if i < window_size - 1 {
-            // For the first window_size-1 points, use cumulative standard deviation
-            let slice = &data[0..=i];
-            let mean = slice.iter().sum::<f64>() / (i + 1) as f64;
-            let variance = if i == 0 {
-                0.0 // Single data point, variance is 0
-            } else {
-                slice.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (i + 1) as f64
-            };
-            let std = variance.sqrt();
-            result.push(std);
-        } else {
-            // For subsequent points, use fixed window size moving standard deviation
-            // Ensure i >= window_size - 1, so i + 1 >= window_size, therefore i - window_size + 1 >= 0
-            let start_idx = i + 1 - window_size; // Equivalent to i - window_size + 1, but safer
-            let slice = &data[start_idx..=i];
-            let mean = slice.iter().sum::<f64>() / window_size as f64;
-            let variance =
-                slice.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / window_size as f64;
-            let std = variance.sqrt();
-            result.push(std);
-        }
-    }
-
-    result
-}
-
-/// Rolling minimum over a sliding window (same edge semantics as moving_average)
-fn moving_min(data: &[f64], window_size: usize) -> Vec<f64> {
-    if data.is_empty() || window_size == 0 {
-        return vec![];
-    }
-    let mut result = Vec::with_capacity(data.len());
-    for i in 0..data.len() {
-        let start = if window_size == 1 || i < window_size - 1 {
-            0
-        } else {
-            i + 1 - window_size
-        };
-        let min = data[start..=i]
-            .iter()
-            .cloned()
-            .fold(f64::INFINITY, f64::min);
-        result.push(min);
-    }
-    result
-}
-
-/// Rolling maximum over a sliding window (same edge semantics as moving_average)
-fn moving_max(data: &[f64], window_size: usize) -> Vec<f64> {
-    if data.is_empty() || window_size == 0 {
-        return vec![];
-    }
-    let mut result = Vec::with_capacity(data.len());
-    for i in 0..data.len() {
-        let start = if window_size == 1 || i < window_size - 1 {
-            0
-        } else {
-            i + 1 - window_size
-        };
-        let max = data[start..=i]
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        result.push(max);
-    }
-    result
-}
-
-/// Exponential weighted moving average with smoothing factor `alpha`.
-/// The first value is seeded with `data[0]` (no warm-up needed).
-fn ewm(data: &[f64], alpha: f64) -> Vec<f64> {
-    if data.is_empty() {
-        return vec![];
-    }
-    let mut result = Vec::with_capacity(data.len());
-    let mut prev = data[0];
-    result.push(prev);
-    for &val in &data[1..] {
-        prev = alpha * val + (1.0 - alpha) * prev;
-        result.push(prev);
-    }
-    result
-}
-
+/// Build column-major training and scoring matrices in timestamp order.
+/// A row can see calendar information for its own timestamp, but only
+/// observations strictly before it. Carry history into the scoring window.
 fn extract_features(
-    timestamps: &[f64],
-    values: &[f64],
+    history: TimeSeriesInput<'_>,
+    current: TimeSeriesInput<'_>,
     periods: &[usize],
+    n_lags: usize,
 ) -> (Vec<f64>, Vec<f64>, usize) {
-    // Extract time features and statistical features from time series historical data
-    // Changed to directly predict absolute values instead of differences, so the model can better learn the relationship between time features and values
-    // Ensure data and history_data use the same time feature extraction method (both use extract_time_features function)
-
-    let n_samples = timestamps.len();
-    let n_time_features = 14; // 6 linear-normalized + 8 periodic (hour, weekday, dom, month, quarter, is_weekend + sin/cos for hour/week/month/dom)
-    let n_stat_features = 5; // moving avg, moving std, rolling min, rolling max, EWM
-    let n_lag_features = periods.len(); // Number of lag features: dynamically determined based on periods
-    let n_features = n_time_features + n_stat_features + n_lag_features;
-
-    // Calculate rolling statistics
-    let window_size = 5;
-    let moving_avg = moving_average(values, window_size);
-    let moving_std_dev = moving_std(values, window_size);
-    let rolling_min_vals = moving_min(values, window_size);
-    let rolling_max_vals = moving_max(values, window_size);
-    let ewm_vals = ewm(values, 0.3);
-
-    let mut targets = Vec::with_capacity(n_samples);
-
-    // Build feature columns (column-major order for Matrix)
-    let mut columns: Vec<Vec<f64>> = (0..n_features)
-        .map(|_| Vec::with_capacity(n_samples))
-        .collect();
-
-    for i in 0..n_samples {
-        let time_features = extract_time_features(timestamps[i]);
-
-        // Time features (14 columns)
-        for j in 0..14 {
-            columns[j].push(time_features[j]);
+    let width = 19 + periods.len() + n_lags;
+    let mut train = vec![f64::NAN; history.len() * width];
+    let mut score = vec![f64::NAN; current.len() * width];
+    let values = [history.values, current.values].concat();
+    let mut ewm = f64::NAN;
+    for (i, &time) in history
+        .timestamps
+        .iter()
+        .chain(current.timestamps)
+        .enumerate()
+    {
+        let (matrix, row, rows) = if i < history.len() {
+            (&mut train, i, history.len())
+        } else {
+            (&mut score, i - history.len(), current.len())
+        };
+        let mut set = |col: usize, value: f64| matrix[col * rows + row] = value;
+        for (col, feature) in extract_time_features(time).into_iter().enumerate() {
+            set(col, feature);
         }
-
-        // Statistical features (5 columns)
-        columns[14].push(moving_avg[i]);
-        columns[15].push(moving_std_dev[i]);
-        columns[16].push(rolling_min_vals[i]);
-        columns[17].push(rolling_max_vals[i]);
-        columns[18].push(ewm_vals[i]);
-
-        // Lag features
-        for (lag_idx, &period) in periods.iter().enumerate() {
-            let lag_val = if i >= period {
-                values[i - period]
-            } else {
-                values[0]
-            };
-            columns[19 + lag_idx].push(lag_val);
+        if i == 0 {
+            continue;
         }
-
-        // Target value is current absolute value (not difference)
-        targets.push(values[i]);
+        let recent = &values[i.saturating_sub(5)..i];
+        let mean = recent.iter().sum::<f64>() / recent.len() as f64;
+        let variance = recent.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / recent.len() as f64;
+        set(14, mean);
+        set(15, variance.sqrt());
+        set(16, recent.iter().copied().fold(f64::INFINITY, f64::min));
+        set(17, recent.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let previous = values[i - 1];
+        ewm = if ewm.is_finite() {
+            0.3 * previous + 0.7 * ewm
+        } else {
+            previous
+        };
+        set(18, ewm);
+        for (col, lag) in periods.iter().copied().chain(1..=n_lags).enumerate() {
+            if let Some(index) = i.checked_sub(lag) {
+                set(19 + col, values[index]);
+            }
+        }
     }
-
-    // Flatten to column-major Vec<f64> for perpetual Matrix
-    let flat_features: Vec<f64> = columns.into_iter().flat_map(|c| c).collect();
-
-    (flat_features, targets, n_features)
+    (train, score, width)
 }
 
 /// Calculate residual standard deviation
@@ -426,81 +273,95 @@ pub fn forecast_with_storage(
     let std_dev_multiplier = options.std_dev_multiplier.unwrap_or(2.0);
     let allow_negative_bounds = options.allow_negative_bounds.unwrap_or(false);
 
-    let (data_features, _data_targets, data_n_features) =
-        extract_features(data.timestamps, data.values, &options.periods);
-    let (history_features, history_targets, history_n_features) = extract_features(
-        history_data.timestamps,
-        history_data.values,
-        &options.periods,
-    );
-
-    // Create matrix (created at caller to maintain lifetime)
-    let matrix = Matrix::new(&data_features, data.len(), data_n_features);
-    let matrix_history = Matrix::new(&history_features, history_data.len(), history_n_features);
-
-    // First try to load model from database
-    if let Some(db) = storage {
-        if let Ok(model) = load_model_from_db(db, &options.uuid) {
-            MODEL_USAGE.record_reuse();
-            // Residual std must be computed on the training set (history), not on the
-            // current evaluation window — using current-data residuals would be data leakage.
-            let history_pred = model.predict(&matrix_history, true);
-            let residual_std = calculate_residual_std(&history_targets, &history_pred);
-            let pred = model.predict(&matrix, true);
-            return Ok(compute_anomaly(
-                data.timestamps,
-                data.values,
-                &pred,
-                residual_std,
-                std_dev_multiplier,
-                allow_negative_bounds,
-            ));
-        }
-        // Model doesn't exist, continue training new model
+    if history_data.len() != history_data.values.len() || data.len() != data.values.len() {
+        return Err(RsodError::Validation(
+            "forecast timestamp/value length mismatch",
+        ));
     }
-
-    let budget = options.budget.unwrap_or(1.0);
-    let mut model = PerpetualBooster::default()
-        .set_objective(Objective::SquaredLoss)
-        .set_num_threads(options.num_threads)
-        .set_budget(budget)
-        .set_max_bin(options.max_bin.unwrap_or(255))
-        .set_seed(options.seed.unwrap_or(0))
-        .set_log_iterations(options.log_iterations.unwrap_or(0))
-        .set_iteration_limit(options.iteration_limit)
-        .set_timeout(options.timeout)
-        .set_stopping_rounds(options.stopping_rounds);
-
-    // Use perpetual's split functionality: pass training weights and validation set indices
-    // fit method signature: fit(matrix, targets, train_weights, valid_indices)
-    // Third parameter is training weights (f64 array), must match full dataset length
-    // Fourth parameter is validation set indices (u64 array)
-    // Note: Here we use the full matrix and targets, perpetual library will automatically split based on valid_indices
-    model
-        .fit(&matrix_history, &history_targets, None, None)
-        .classify(ErrorKind::Detection, "fit forecast model")?;
-    MODEL_USAGE.record_training();
-    // After training, save model to database
-    if let Some(db) = storage {
-        let json = model
-            .json_dump()
-            .classify(ErrorKind::Model, "serialize forecast model")?;
-        db.save(&options.uuid, json.as_bytes())?;
+    if options.periods.contains(&0) {
+        return Err(RsodError::Validation(
+            "forecast periods must span at least one sample",
+        ));
     }
-    // Residual std must be computed on the training set (history), not on the
-    // current evaluation window — using current-data residuals would be data leakage.
-    let history_pred = model.predict(&matrix_history, true);
-    let residual_std = calculate_residual_std(&history_targets, &history_pred);
-    let pred = model.predict(&matrix, true);
-
-    // Predict data.len() future values
-    // Use the last n_lags points of history_data as the starting point for prediction
-    if history_data.len() < n_lags {
+    if history_data.len() < n_lags.max(2) {
         return Err(RsodError::InsufficientData {
-            need: n_lags,
+            need: n_lags.max(2),
             got: history_data.len(),
         });
     }
+    if data.is_empty() {
+        return Err(RsodError::EmptyData);
+    }
+    if history_data
+        .timestamps
+        .iter()
+        .chain(data.timestamps)
+        .try_fold(f64::NEG_INFINITY, |prev, &t| {
+            (t.is_finite() && t > prev).then_some(t)
+        })
+        .is_none()
+    {
+        return Err(RsodError::Validation(
+            "forecast history and observations must be strictly increasing",
+        ));
+    }
+    // Bound user-controlled lag and period expansion before allocating
+    // the two dense matrices. The booster uses additional working memory.
+    const MATRIX_BYTES: usize = 256 * 1024 * 1024;
+    let columns = 19usize
+        .saturating_add(options.periods.len())
+        .saturating_add(n_lags);
+    let rows = history_data.len().saturating_add(data.len());
+    if rows.saturating_mul(columns) > MATRIX_BYTES / size_of::<f64>() {
+        return Err(RsodError::BudgetExceeded(
+            "forecast matrices exceed 256 MiB".into(),
+        ));
+    }
+    let model_key = format!(
+        "forecast:v2:{n_lags}:{:?}:{}",
+        options.periods, options.uuid
+    );
+    let (history_features, data_features, width) =
+        extract_features(history_data, data, &options.periods, n_lags);
+    let history_targets = history_data.values;
+    let matrix = Matrix::new(&data_features, data.len(), width);
+    let matrix_history = Matrix::new(&history_features, history_data.len(), width);
+
+    let model = if let Some(model) = storage.and_then(|db| load_model_from_db(db, &model_key).ok())
+    {
+        MODEL_USAGE.record_reuse();
+        model
+    } else {
+        let budget = options.budget.unwrap_or(1.0);
+        let mut model = PerpetualBooster::default()
+            .set_objective(Objective::SquaredLoss)
+            .set_num_threads(options.num_threads)
+            .set_budget(budget)
+            .set_max_bin(options.max_bin.unwrap_or(255))
+            .set_seed(options.seed.unwrap_or(0))
+            .set_log_iterations(options.log_iterations.unwrap_or(0))
+            .set_iteration_limit(options.iteration_limit)
+            .set_timeout(options.timeout)
+            .set_stopping_rounds(options.stopping_rounds);
+
+        model
+            .fit(&matrix_history, history_targets, None, None)
+            .classify(ErrorKind::Detection, "fit forecast model")?;
+        MODEL_USAGE.record_training();
+        // After training, save model to database
+        if let Some(db) = storage {
+            let json = model
+                .json_dump()
+                .classify(ErrorKind::Model, "serialize forecast model")?;
+            db.save(&model_key, json.as_bytes())?;
+        }
+        model
+    };
+    // Residual std must be computed on the training set (history), not on the
+    // current evaluation window — using current-data residuals would be data leakage.
+    let history_pred = model.predict(&matrix_history, true);
+    let residual_std = calculate_residual_std(history_targets, &history_pred);
+    let pred = model.predict(&matrix, true);
 
     Ok(compute_anomaly(
         data.timestamps,
@@ -568,6 +429,10 @@ fn compute_anomaly(
     }
 }
 
+/// Completed training runs and successfully reused models.
+pub static MODEL_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
+    std::sync::LazyLock::new(Default::default);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +441,43 @@ mod tests {
 
     const CURRENT_FIXTURE: &str = "realAdExchange/p24h7d_anom_curr_exchange2_cpm.csv";
     const HISTORY_FIXTURE: &str = "realAdExchange/p24h7d_clean_hist_exchange2_cpm.csv";
+
+    #[test]
+    fn current_target_cannot_change_its_own_features() {
+        let history = TimeSeriesInput::new(&[1., 2., 3.], &[1., 2., 3.]);
+        let extract = |values: &[f64]| {
+            extract_features(history, TimeSeriesInput::new(&[4., 5.], values), &[1, 3], 2)
+        };
+        let (_, a, width) = extract(&[4., 5.]);
+        let (_, b, _) = extract(&[400., 500.]);
+        for col in 0..width {
+            assert_eq!(a[2 * col].to_bits(), b[2 * col].to_bits());
+        }
+        assert_eq!(a[14 * 2], 2.);
+        assert_eq!(a[19 * 2], 3.);
+        assert_eq!(a[20 * 2], 1.);
+        assert_ne!(a[19 * 2 + 1], b[19 * 2 + 1]);
+    }
+
+    #[test]
+    fn invalid_lags_and_large_matrices_fail_before_training() {
+        let ts: Vec<_> = (0..6000).map(f64::from).collect();
+        let history = TimeSeriesInput::new(&ts, &ts);
+        let current = TimeSeriesInput::new(&[6000.], &[1.]);
+        let mut options = ForecasterOptions {
+            n_lags: Some(6000),
+            ..Default::default()
+        };
+        assert!(matches!(
+            forecast(current, history, &options),
+            Err(RsodError::BudgetExceeded(_))
+        ));
+        options.periods = vec![0];
+        assert!(matches!(
+            forecast(current, history, &options),
+            Err(RsodError::Validation(_))
+        ));
+    }
 
     #[test]
     fn test_forecast_metrics() {
@@ -630,7 +532,3 @@ mod tests {
         metrics.assert_default(baseline_mae, baseline_rmse);
     }
 }
-
-/// Completed training runs and successfully reused models.
-pub static MODEL_USAGE: std::sync::LazyLock<rsod_core::usage::ModelUsage> =
-    std::sync::LazyLock::new(Default::default);

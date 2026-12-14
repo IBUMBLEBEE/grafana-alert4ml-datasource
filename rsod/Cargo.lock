@@ -4230,6 +4230,7 @@ dependencies = [
  "rsod-forecaster",
  "rsod-kmeans",
  "rsod-storage",
+ "rsod-utils",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

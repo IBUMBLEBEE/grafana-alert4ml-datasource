@@ -1,7 +1,7 @@
 //! Process-wide counts per detector, independent of the observability exporter.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ModelUsage {
     trained: AtomicU64,
     reused: AtomicU64,

@@ -29,5 +29,8 @@ rsod-forecaster.workspace = true
 rsod-storage.workspace = true
 prometheus = { version = "0.14", default-features = false }
 
+[dev-dependencies]
+rsod-utils.workspace = true
+
 [lints]
 workspace = true
