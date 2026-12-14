@@ -568,6 +568,53 @@ mod tests {
     use rsod_core::{DetectionReadiness, Detector, TimeSeriesInput};
 
     #[test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    fn postgres_v2_restarts_reuse_verified_models_and_reject_backfills() {
+        use rsod_core::ModelStorage;
+        let connect = || {
+            rsod_storage::Storage::new(
+                "kmeans-pg-replay".into(),
+                Some(std::env::var("RSOD_TEST_PG_A").unwrap().parse().unwrap()),
+            )
+        };
+        let db = connect();
+        let uuid = "pg-restart";
+        let key = format!("kmeans:v3:{uuid}");
+        db.delete(&key).unwrap();
+        let (ts, mut values) = replay_series(3601);
+        let query = |storage: &dyn ModelStorage, values: &[f64]| {
+            *model_slot(storage.namespace(), uuid)
+                .unwrap()
+                .lock()
+                .unwrap() = None;
+            KmeansEngine
+                .detect(&DetectRequest {
+                    history: TimeSeriesInput::new(&ts[..3600], &values[..3600]),
+                    current: TimeSeriesInput::new(&ts[3600..], &values[3600..]),
+                    storage: Some(storage),
+                    uuid: uuid.into(),
+                    interval_ms: 60000,
+                    cancelled: None,
+                    hyper_params: serde_json::json!({"v2":{}}),
+                })
+                .unwrap()
+                .result
+                .scores
+                .unwrap()
+        };
+        let original = query(&db, &values);
+        assert!(db.exists(&key).unwrap());
+        drop(db);
+        let db = connect();
+        assert_eq!(query(&db, &values), original);
+        assert_eq!(training_count(uuid, 216000), 1);
+        values[3400] += 10.;
+        query(&db, &values);
+        assert_eq!(training_count(uuid, 216000), 2);
+        db.delete(&key).unwrap();
+    }
+
+    #[test]
     fn seasonal_revision_outside_local_window_invalidates_calibration() {
         let options = KmeansOptions {
             v2: Some(crate::V2Options {
@@ -687,7 +734,27 @@ mod tests {
                 )
                 .unwrap()
             };
+            let mut archive = Archive::default();
+            let mut verified = |end: i64, values: &[f64]| {
+                let until = (end / step) as usize;
+                let start = ((end - first) / step) as usize;
+                let output = fit_windows(
+                    &times[start..until],
+                    &values[start..until],
+                    step * 1000,
+                    end,
+                    &options,
+                    None,
+                    &archive,
+                )
+                .unwrap();
+                archive.publish(end, output.input, output.ids, &output.ensemble.models);
+                archive.trim(MAX_SNAPSHOT_BYTES);
+                (output.ensemble, output.trained)
+            };
+            let mut verified_time = Duration::ZERO;
             let mut rolling = fit(first, &values, &options);
+            assert_eq!(verified(first, &values), (rolling.clone(), 18));
             assert_eq!(rolling.models.len(), options.max_models);
             let (mut full_time, mut incremental_time) = (Duration::ZERO, Duration::ZERO);
             for shift in 1..=8 {
@@ -701,12 +768,18 @@ mod tests {
                 newest.models.append(&mut rolling.models);
                 rolling = newest;
                 incremental_time += start.elapsed();
+                let start = Instant::now();
+                let (actual, trained) = verified(anchor, &values);
+                verified_time += start.elapsed();
+                assert_eq!(actual, expected);
+                assert_eq!(trained, 1);
                 // Equality covers centroids, normalization extrema, window
                 // boundaries and the exact set of models used for voting.
                 assert_eq!(rolling, expected);
             }
             println!(
-                "step={step}s shifts=8 full_us={} incremental_us={}",
+                "step={step}s shifts=8 verified_us={} full_us={} incremental_us={}",
+                verified_time.as_micros(),
                 full_time.as_micros(),
                 incremental_time.as_micros()
             );
@@ -717,6 +790,9 @@ mod tests {
             let refitted = fit(end, &revised, &options);
             assert_eq!(refitted.models[0], rolling.models[0]);
             assert_ne!(refitted, rolling);
+            let (corrected, trained) = verified(end, &revised);
+            assert_eq!(corrected, refitted);
+            assert_eq!(trained, 2);
         }
     }
 
