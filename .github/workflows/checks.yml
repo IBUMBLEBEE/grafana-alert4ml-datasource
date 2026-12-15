@@ -3,6 +3,10 @@ name: Quality checks
 on:
   pull_request:
   workflow_call:
+    inputs:
+      revision:
+        description: Commit resolved from the release tag
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
@@ -22,7 +28,8 @@ jobs:
       - run: npm run test:ci
 
   backend:
-    runs-on: ubuntu-latest
+    # Playwright 1.58 does not ship Chromium for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:17
@@ -44,6 +51,8 @@ jobs:
       RSOD_TEST_PG_B: postgres://postgres:test@127.0.0.1:5432/secondary
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup show active-toolchain
       - run: cargo fmt --all --check

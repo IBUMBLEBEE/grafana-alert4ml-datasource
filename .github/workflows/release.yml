@@ -4,31 +4,51 @@ on:
   push:
     tags:
       - 'v*' # Run workflow on version tags, e.g. v1.0.0.
-  workflow_dispatch:  # Allow manual triggering from GitHub UI
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild (e.g. v0.6.0)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
 
 jobs:
   checks:
+    needs: validate
     uses: ./.github/workflows/checks.yml
+    with:
+      revision: ${{ needs.validate.outputs.revision }}
 
   # ── Step 0: Validate tag matches package.json version ────────
   validate:
     runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.version.outputs.revision }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - name: Require a release tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$ ]]'
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Validate tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/')
+        id: version
         shell: bash
         run: |
-          TAG_VERSION="${{ github.ref_name }}"
-          TAG_VERSION="${TAG_VERSION#v}"
+          TAG_VERSION="${RELEASE_TAG#v}"
           PKG_VERSION="$(npm pkg get version | tr -d '"')"
           if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
             echo "ERROR: tag version ($TAG_VERSION) != package.json version ($PKG_VERSION)"
             echo "Run: ./scripts/release-pre.sh $TAG_VERSION  and commit before tagging."
             exit 1
           fi
-          echo "✓ Tag ${{ github.ref_name }} matches package.json version $PKG_VERSION"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
   # ── Step 1: Build frontend once ─────────────────────────────
   build-frontend:
@@ -36,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
 
       - name: Run Node.js Builder
         uses: ./.github/actions/js-builder
@@ -49,7 +71,7 @@ jobs:
 
   # ── Step 2: Build Rust backend per platform ──────────────────
   build-backend:
-    needs: build-frontend
+    needs: [validate, build-frontend]
     runs-on: ubuntu-latest
     env:
       PLUGIN_NAME: ibumblebee-alert4ml-datasource
@@ -68,6 +90,8 @@ jobs:
           sudo apt-get install -y pkg-config zip tar
 
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
 
       - name: Run Rust Builder
         uses: ./.github/actions/rust-builder
@@ -91,27 +115,28 @@ jobs:
         run: |
           cp -f README.md dist/README.md 2>/dev/null || true
           mv dist ${{ env.PLUGIN_NAME }}
-          zip -r ${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-${{ matrix.os_arch }}.zip ${{ env.PLUGIN_NAME }}/
-          tar -czf ${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-${{ matrix.os_arch }}.tar.gz ${{ env.PLUGIN_NAME }}/
+          zip -r ${{ env.PLUGIN_NAME }}-${{ needs.validate.outputs.tag }}-${{ matrix.os_arch }}.zip ${{ env.PLUGIN_NAME }}/
+          tar -czf ${{ env.PLUGIN_NAME }}-${{ needs.validate.outputs.tag }}-${{ matrix.os_arch }}.tar.gz ${{ env.PLUGIN_NAME }}/
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.os_arch }}
           path: |
-            ${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-${{ matrix.os_arch }}.zip
-            ${{ env.PLUGIN_NAME }}-${{ github.ref_name }}-${{ matrix.os_arch }}.tar.gz
+            ${{ env.PLUGIN_NAME }}-${{ needs.validate.outputs.tag }}-${{ matrix.os_arch }}.zip
+            ${{ env.PLUGIN_NAME }}-${{ needs.validate.outputs.tag }}-${{ matrix.os_arch }}.tar.gz
           retention-days: 1
 
   # ── Step 3: Create GitHub release with all platform packages ─
   release:
-    needs: build-backend
+    needs: [validate, build-backend]
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.validate.outputs.revision }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -137,6 +162,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.validate.outputs.tag }}
           body_path: release-notes.md
           files: |
             *.zip
