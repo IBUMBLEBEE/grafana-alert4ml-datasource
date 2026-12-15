@@ -463,20 +463,47 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             req.history.timestamps[..history_end].partition_point(|t| *t < current_start - 86400.),
         );
     }
+    let filter_enabled = options
+        .v2
+        .as_ref()
+        .is_some_and(|o| o.noise_filter && o.profile != crate::Profile::Legacy)
+        && req.interval_ms <= 3_600_000;
+    let feature_start = context_start;
+    if filter_enabled {
+        let start = req.history.timestamps[..history_end]
+            .partition_point(|t| *t < current_start - crate::noise::LOOKBACK);
+        context_start = context_start.min(start.saturating_sub(crate::noise::PRIME + 1));
+    }
     let mut timestamps = req.history.timestamps[context_start..history_end].to_vec();
     let mut values = req.history.values[context_start..history_end].to_vec();
     let context_len = timestamps.len();
     timestamps.extend_from_slice(req.current.timestamps);
     values.extend_from_slice(req.current.values);
-    let features = profiled(&timestamps, &values, req.interval_ms, options.profile())?;
+    let skip = feature_start - context_start;
+    let features = profiled(
+        &timestamps[skip..],
+        &values[skip..],
+        req.interval_ms,
+        options.profile(),
+    )?;
     let mut decision = crate::v2::Decision::default();
-
+    let mut noise = if filter_enabled {
+        crate::noise::NoiseFilter::new(&timestamps, &values, req.interval_ms, &ensemble.models)
+    } else {
+        None
+    };
+    if let Some(filter) = &mut noise {
+        filter.prime(context_len);
+    }
     let mut anomalies = vec![0.0; req.current.len()];
     let mut scores = vec![f64::NAN; req.current.len()];
     let mut validity = vec![false; req.current.len()];
-    for (current_index, result_index) in (context_len..features.len()).enumerate() {
+    for (current_index, result_index) in (context_len - skip..features.len()).enumerate() {
         let Some(point) = &features[result_index] else {
             decision = crate::v2::Decision::default();
+            if let Some(filter) = &mut noise {
+                filter.gap();
+            }
             continue;
         };
         let decision_result = if let Some(v2) = &options.v2 {
@@ -485,6 +512,9 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
                 &point.values,
                 v2,
                 options.anomaly_threshold,
+                noise
+                    .as_mut()
+                    .is_none_or(|filter| filter.permits(result_index + skip)),
             )
         } else {
             ensemble

@@ -39,6 +39,7 @@ pub struct V2Options {
     pub vote: Vote,
     pub quorum_percent: u8,
     pub partial_ready: bool,
+    pub noise_filter: bool,
     pub confirm_points: usize,
     pub window_points: usize,
     pub recovery_points: usize,
@@ -53,6 +54,7 @@ impl Default for V2Options {
             vote: Vote::Quorum,
             quorum_percent: 75,
             partial_ready: false,
+            noise_filter: false,
             confirm_points: 1,
             window_points: 1,
             recovery_points: 1,
@@ -117,6 +119,10 @@ fn distance(model: &KmeansModel, vector: &FeatureVector) -> f64 {
 }
 
 impl Calibration {
+    pub(crate) fn level(&self) -> (f64, f64) {
+        (self.mean[0], self.scale[0])
+    }
+
     pub fn normalize(vectors: &mut [FeatureVector], coverage: f64, profile: Profile) -> Self {
         let mut result = Self {
             mean: [0.; FEATURE_WIDTH],
@@ -232,6 +238,7 @@ impl Decision {
         point: &FeatureVector,
         options: &V2Options,
         threshold: f64,
+        corroborated: bool,
     ) -> Option<(f64, bool)> {
         if models.is_empty() {
             return None;
@@ -248,6 +255,7 @@ impl Decision {
             .map_or(raw, |prev| prev + (raw - prev) * options.smoothing);
         self.smooth = Some(score);
         let mut score = score;
+        let mut supported = corroborated;
         if options.cusum_limit > 0. {
             // Two-sided CUSUM on standardized levels. Bound each contribution
             // so an isolated outlier cannot dominate an entire range.
@@ -259,9 +267,14 @@ impl Decision {
                 / models.len() as f64;
             self.upward = (self.upward + z - 0.5).clamp(0., options.cusum_limit);
             self.downward = (self.downward - z - 0.5).clamp(0., options.cusum_limit);
-            score = score.max(100. * (self.upward.max(self.downward) / options.cusum_limit));
+            let cumulative = 100. * (self.upward.max(self.downward) / options.cusum_limit);
+            supported |= cumulative >= threshold;
+            score = score.max(cumulative);
         }
-        Some((score, self.confirm(score >= threshold, options)))
+        Some((
+            score,
+            self.confirm(supported && score >= threshold, options),
+        ))
     }
 
     fn confirm(&mut self, hit: bool, options: &V2Options) -> bool {
@@ -362,13 +375,16 @@ mod tests {
         let point = [1., 0., 0., 0., 0., 0.];
         for expected in [false, false, false, true] {
             assert_eq!(
-                decision.evaluate(&models, &point, &opt, 99.).unwrap().1,
+                decision
+                    .evaluate(&models, &point, &opt, 99., true)
+                    .unwrap()
+                    .1,
                 expected
             );
         }
         assert!(
             !Decision::default()
-                .evaluate(&models, &point, &opt, 99.)
+                .evaluate(&models, &point, &opt, 99., true)
                 .unwrap()
                 .1
         );
