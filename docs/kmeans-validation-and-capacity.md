@@ -54,6 +54,42 @@ GRAFANA_URL=http://127.0.0.1:3003 npm run e2e -- \
 
 2026-12-15 本地复测见[当前验证结果](optimization-tracker.md#当前验证结果)和[多面板并发](optimization-tracker.md#p5-多面板并发)。下列记录保留作历史对照，生产验收表仍需用目标环境和独立样本填写。
 
+### 自动回归检查
+
+[质量工作流](../.github/workflows/checks.yml)在 PR 和发布前运行。下表中的限值用于捕获明显退化，生产时延要求需按业务另行验收。
+
+| 测试                                                               | 验收条件                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [K-means 质量](../rsod/crates/rsod-backend/tests/kmeans_noise.rs)  | 逐条检查 7 条真实序列的有效点数、异常点命中数及已命中事件的首报上限。Balanced / Seasonal 汇总异常点召回率至少 10.80% / 13.14%。各自保留关闭过滤时至少 60% 的异常命中点，误报点至少减少 25%，误报次数下降。另有 8 条合成序列。 |
+| [滑窗驻留内存](../rsod/crates/rsod-kmeans/tests/sliding_memory.rs) | 独立 Linux 进程内，8 条序列各滑动 2,048 次，每次前进 30 分钟。第 128 轮记录预热 RSS，最终增幅不超过 8 MiB，峰值增幅不超过 16 MiB 且峰值低于 96 MiB。另检查有效性和训练、复用计数。                                            |
+| [数据库断连](../rsod/crates/rsod-storage/tests/outage.rs)          | 本地中继中断已有连接，接受新连接但暂不应答，再持续断开新连接。总计 30 秒，覆盖多轮重连退避。8 个并发检查各自须在 7 秒内失败，恢复后原连接池须在重试期限内读到旧值并完成新写入。                                               |
+| [多数据源隔离](../tests/load.integration.spec.ts)                  | 两个数据源共用上游、凭据与查询键，并发首次查询应各自未命中并训练。数据库探针检查同一模型键确实存在两份不同命名空间的非空归档。接着 16 个并发查询全部复用。                                                                    |
+| [Grafana 负载](../tests/load.integration.spec.ts)                  | 32 并发，每请求 100 条序列，8 个面板，预热 32 次后计时 320 次。插件进程峰值 RSS 低于 256 MiB，预热后 RSS 增幅低于 96 MiB。历史完整命中率和模型复用率均至少 98%，吞吐超过 10 请求/秒，P95 低于 3 秒，P99 低于 5 秒。           |
+
+历史命中率只计算实际执行查找的请求，等待相同请求完成的跟随者单独计数。百分位采用最近秩，计时从 Playwright 发出 HTTP 请求到收到响应。吞吐量包含响应校验。RSS 取插件子进程的 Linux `VmRSS` 和 `VmHWM`，不包含浏览器、Grafana 主进程和数据库。滑窗测试在短时间内回放约 42.7 天数据，不能代替持续数周的在线运行。
+
+#### 完整复现
+
+使用 Linux x86_64、独立工作副本和两个可丢弃的 PostgreSQL 数据库。设置 `RSOD_TEST_PG_A`、`RSOD_TEST_PG_B` 连接串，并让 `PGHOST`、`PGPORT`、`PGUSER`、`PGPASSWORD`、`PGDATABASE` 指向 B 库。工作流使用 PostgreSQL 17 服务。避免指向业务数据库或已有 Grafana 实例。
+
+```bash
+(cd rsod && cargo test --locked --workspace --no-fail-fast -- --include-ignored)
+(cd rsod && cargo build --locked --release -p rsod-backend)
+(cd rsod && cargo build --locked -p rsod-storage --example grafana_scopes)
+npm ci
+npm run build
+node_modules/.bin/playwright install --with-deps chromium
+bash scripts/grafana-e2e.sh
+```
+
+脚本校验 Grafana 11.5.3 压缩包的 SHA-256，在本机回环地址启动临时实例，结束时关闭实例并清理临时目录。可指定 `GRAFANA_ARCHIVE` 复用同版本压缩包。脚本禁止跳过用例。单独运行 Playwright 时，缺少数据库探针会使用试用模式，缺少本机 Grafana PID 会跳过 RSS 测试。
+
+#### 本地结果
+
+2026-12-15，提交 `7991ed0` 对应的测试代码，Rust 1.93.0-nightly、Node 26.13.0、PostgreSQL 19。08:57:33 至 08:58:52 工作区 237 项全部通过，含 4 项数据库测试。滑窗独立运行 16,384 次检测，预热、结束和峰值 RSS 均为 4,100 KiB。
+
+09:00:35 至 09:01:56，临时 Grafana OSS 11.5.3 与 Chromium 共 12 项通过。隔离测试使用同一 PostgreSQL 数据库。负载测试使用试用模式和 TestData，吞吐 115.3 请求/秒，P95 为 292.7 ms，P99 为 299.7 ms。插件预热后 RSS 为 49,056 KiB，峰值为 70,976 KiB。218 次历史查找全部命中，32,000 次模型复用。GitHub 托管运行结果待实际工作流执行后确认。
+
 ### 2026-09-27 已有记录
 
 以下是实施计划中已经记录的结果，尚未包含本文要求的生产回放或容量实测：
