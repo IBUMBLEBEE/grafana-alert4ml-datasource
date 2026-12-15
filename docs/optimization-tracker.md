@@ -4,13 +4,14 @@
 
 ## 当前验证结果
 
-2026-12-15 本地复测，Rust 工作区包含四项 PostgreSQL 集成测试，共 237 项通过、0 项失败、0 项忽略。后端单测 96/96 通过，三引擎回放通过。全量并发验证曾暴露上游许可测试依赖空闲时刻的问题，改为持有四个许可后检查剩余量，与 HTTP 连接测试并发复跑十轮通过。
+2026-12-15 本地复测，Rust 工作区包含四项 PostgreSQL 集成测试，共 245 项通过、0 项失败、0 项忽略。后端单测 104/104 通过，三引擎回放通过。全量并发验证曾暴露上游许可测试依赖空闲时刻的问题，改为持有四个许可后检查剩余量，与 HTTP 连接测试并发复跑十轮通过。
 
+- [检测和显示步长分离](detection-intervals.md)覆盖三个算法、Prometheus 窗口、按重训边界回放和长范围分块。已验证 K-means 实际面板缩放、Baseline 和 Forecast 跨日对齐。使用 TestData 验证重叠信号，Prometheus 配置读取使用本地模拟 HTTP 服务。
 - [新增自动回归检查](kmeans-validation-and-capacity.md#自动回归检查)覆盖逐事件首报延迟、召回率、真实存储隔离、数据库断连、滑窗内存和并发性能。Grafana E2E 已纳入 PR 与发布工作流。
 - [K-means V2 误报过滤](kmeans-v2.md#误报过滤)在 7 条真实序列回放中降低了误报率，代价是异常点召回下降且部分事件晚报。已有查询保持原判定。
 - 旧版 Baseline 日、周精度均已通过原断言，见[基线复测](#基线复测)。下文的早期批次计数和旧精度值只作历史对照。
 - 前端类型、lint、12 项 Jest 和生产构建通过。Rust 格式与 Release 编译检查通过，Clippy 有警告。工作流通过 actionlint，尚无 GitHub 托管运行结果。
-- Grafana OSS 11.5.3 加载本地发布构建，Chromium 下 Playwright 12/12 通过（含登录和初始化）。覆盖编辑器、K-means 面板、固定步长、TestData 告警 Normal → NoData → Error → Normal。合成跨季节回放通过。生产容量和独立业务样本尚未验收。
+- Grafana OSS 11.5.3 加载本地发布构建，Chromium 下 Playwright 15/15 通过（含登录和初始化）。覆盖编辑器、K-means 面板、固定步长、TestData 告警 Normal → NoData → Error → Normal。合成跨季节回放通过。生产容量和独立业务样本尚未验收。
 
 ## 统一错误处理
 
