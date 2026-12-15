@@ -43,6 +43,22 @@ async fn main() {
         }
     };
 
+    // Install the SIGTERM handler before reporting readiness, including as PID 1.
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to register SIGTERM handler");
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {},
+            result = tokio::signal::ctrl_c() => result.expect("failed to listen for SIGINT"),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for Ctrl+C");
+    };
+
     println!(
         "alert4ml mock-metrics listening on http://{}:{} scenarios={}",
         args.host,
@@ -50,7 +66,10 @@ async fn main() {
         scenario::SCENARIOS.join(",")
     );
 
-    if let Err(e) = axum::serve(listener, http::app()).await {
+    if let Err(e) = axum::serve(listener, http::app())
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }

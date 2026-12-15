@@ -155,6 +155,7 @@ use crate::{
 /// Re-export of `async_trait` proc macro, so plugin implementations don't have to import tonic manually.
 pub use tonic::async_trait;
 
+mod controller;
 mod data;
 mod diagnostics;
 mod noop;
@@ -522,23 +523,28 @@ where
             plugins = %format!("[{}]", plugins.join(" ")),
             "Serving plugin"
         );
+        let controller = controller::Controller::default();
         let router = tonic::transport::Server::builder()
             .trace_fn(|_| tracing::debug_span!("grafana-plugin-sdk"))
+            .add_service(controller.clone())
             .add_service(health_service)
             .add_optional_service(self.diagnostics_service.map(DiagnosticsServer::new))
             .add_optional_service(self.data_service.map(DataServer::new))
             .add_optional_service(self.resource_service.map(ResourceServer::new))
             .add_optional_service(self.stream_service.map(StreamServer::new));
-        if let Some(handler) = self.shutdown_handler {
-            let handler = handler.spawn();
-            router
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), handler.map(|_| ()))
-                .await?;
-        } else {
-            router
-                .serve_with_incoming(TcpListenerStream::new(listener))
-                .await?;
-        }
+        let shutdown = async move {
+            if let Some(handler) = self.shutdown_handler {
+                tokio::select! {
+                    _ = handler.spawn() => {},
+                    _ = controller.shutdown() => {},
+                }
+            } else {
+                controller.shutdown().await;
+            }
+        };
+        router
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .await?;
         Ok(())
     }
 }

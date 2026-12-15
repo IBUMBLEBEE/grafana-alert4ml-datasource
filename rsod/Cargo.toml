@@ -7,9 +7,9 @@ members = [
 exclude = ["crates/rsod-ffi"]
 resolver = "2"
 
-# Vendored grafana-plugin-sdk 0.5.0 with a local frame-deserialization
-# fix (see vendor/grafana-plugin-sdk/README.md). Replace with the crates.io
-# release once upstream ships the fix.
+# Vendored grafana-plugin-sdk 0.5.0 with local frame deserialization and shutdown
+# fixes (see vendor/grafana-plugin-sdk/README.md). Replace with the crates.io
+# release once upstream ships both fixes.
 [patch.crates-io]
 grafana-plugin-sdk = { path = "vendor/grafana-plugin-sdk" }
 

@@ -1,6 +1,6 @@
 # vendored grafana-plugin-sdk 0.5.0
 
-A local copy of the crates.io package `grafana-plugin-sdk = "0.5.0"` with a single deserialization fix.
+A local copy of the crates.io package `grafana-plugin-sdk = "0.5.0"` with local fixes for frame deserialization and plugin shutdown.
 
 ## Why vendored
 
@@ -18,7 +18,7 @@ error decoding response body
 (The Go backend is unaffected: the Go SDK's `json:"name,omitempty"` silently sets the
 value to empty when deserializing missing fields.)
 
-## Local change
+## Frame deserialization
 
 The `Schema` struct in `src/data/frame/de.rs`:
 
@@ -29,10 +29,15 @@ name: String,
 ref_id: String,
 ```
 
-That is the only change (2 lines). Everything else matches crates.io 0.5.0.
+## Plugin shutdown
+
+Grafana calls the HashiCorp go-plugin RPC `/plugin.GRPCController/Shutdown`
+before waiting for the plugin process to exit. The controller in
+`src/backend/controller.rs` acknowledges the empty request and signals tonic
+to drain the server. The optional debug TCP shutdown handler remains available.
 
 ## When to remove
 
-Once the upstream fix is released (a new crates.io version), delete this directory and
+Once an upstream release supports both fixes, delete this directory and
 the `[patch.crates-io]` section in `rsod/Cargo.toml`, and restore
 `grafana-plugin-sdk = "<new version>"`.
