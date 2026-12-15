@@ -1,4 +1,61 @@
 # Changelog
+# 0.6.0 (2026-12-15)
+
+### Bug fixes
+- Fix(editor): use Grafana 13 banners while retaining legacy query notices
+- Fix(query): allow a coarse display bucket to span bounded upstream requests
+- Fix(query): preserve detector worker isolation and bound resolution planning and metadata requests
+- Fix(editor): clear scrape overrides when changing the upstream datasource
+- Fix(render): preserve sparse anomaly fields across empty display blocks
+- Fix(intervals): pin every detector grid and resolve rate windows for panels and alerts
+- Fix: shut down mock-metrics and the Grafana backend plugin gracefully
+- Fix(history): preserve the original TTL when extending a cached window
+- Fix(kmeans): plan the minimum lookback from actual training parameters
+- Fix(baseline): detect sustained departures and correct seasonal drift causally
+- Fix(forecast): prevent target leakage and replay all detectors on fixed windows
+- Fix(baseline): preserve dates and half-open intervals in seasonal evaluation
+
+### Features and enhancements
+- Docs(grafana): record 13.4 validation, upgrade precautions and offline plugin setup
+- Feat(grafana): align SDK and React 19 with 13.4 and use version-aware dashboard tests
+- Chore(grafana): pin development and verified OSS integration runs to 13.4.0
+- Docs(detection): document fixed steps, replay, resource limits and zoom test results
+- Test(grafana): verify baseline and forecast zooms across midnight
+- Test(grafana): compare exact alert grids and anomaly buckets across real panel zooms
+- Perf(query): stream long evaluations in bounded blocks aligned to display buckets
+- Feat(detection): replay fixed model anchors and reuse verified historical results across zooms
+- Docs(test): record regression limits, isolated setup and measured results
+- Ci: run isolated Grafana and Chromium checks for pull requests and releases
+- Test(grafana): verify datasource isolation in PostgreSQL and gate concurrent query performance
+- Test(storage): exercise PostgreSQL worker deadlines and recovery through a 30s outage
+- Test(kmeans): measure resident memory across 16384 sliding detections
+- Test(kmeans): gate recall, coverage and first detection delay per labelled event
+- Docs(kmeans): record false positive rates, detection delays and rollout guidance
+- Feat(editor): expose false positive filtering for new K-means V2 queries
+- Feat(kmeans): filter recurring patterns and stale baseline alerts in V2
+- Docs(kmeans): document safe rollout, bounded archives and V2 replay tradeoffs
+- Perf(kmeans): hash input columns directly and retain seasonal dependencies
+- Test(kmeans): verify PostgreSQL restart recovery and measured incremental retraining
+- Test(kmeans): compare five profiles on four labelled datasets and verify gaps
+- Feat(editor): expose optional K-means V2 controls and effective lookback
+- Feat(kmeans): add opt-in causal features, calibrated scoring, voting and staged readiness
+- Feat(kmeans): validate training inputs, reuse unchanged windows and bound deduplicated snapshots
+- Perf(kmeans): index training windows and copy only sampled vectors
+- Perf(kmeans): refresh model slots in constant time and preserve pinned entries
+- Perf(backend): bound concurrent query buffers with process-wide memory admission
+- Perf(history): coalesce concurrent identical loads and hand off on cancellation
+- Test(grafana): verify live plugin counters and record concurrent query timings
+- Test(kmeans): compare rolling ensemble updates with full retraining and backfills
+- Test(backend): verify upstream capacity under concurrent HTTP traffic
+- Test(http): verify keep-alive reuse and authentication over a real socket
+- Perf(cache): share immutable Arrow buffers for full-frame copies
+- Refactor(editor): split query controls and preserve settings across detector switches
+- Ci: gate pull requests and release builds on frontend and Rust checks
+- Feat(backend): expose query, cache and detector metrics to Grafana
+- Refactor(rsod): unify errors, isolate datasource storage and bound cache usage
+
+Scope model and history access to datasource revisions. Move synchronous database work off Tokio and enforce queue, timeout and memory budgets. Document migration and validation results.
+**Full Changelog**: https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/compare/v0.5.1...v0.6.0
 # 0.5.1 (2026-09-27)
 
 ### Features and enhancements
