@@ -1,5 +1,5 @@
 import { test, expect } from '@grafana/plugin-e2e';
-import type { APIRequestContext } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
 import {
   ALERT4ML_DS_NAME,
   createAlert4MLDataSource,
@@ -204,19 +204,13 @@ test.describe('K-means end-to-end', () => {
   });
 });
 
-test('auto interval changes with zoom and width while overlapping K-means signals stay identical', async ({
-  request,
-  createDataSource,
-  page,
-}) => {
-  test.setTimeout(90_000);
-  await createAlert4MLDataSource(createDataSource);
-  await createTestDataSource(createDataSource);
+// TestData repeats this wave from the Unix epoch, independent of the query range.
+const minuteWave = Array.from({ length: 239 }, (_, i) => (i < 4 ? 100 : 10 + (i % 13)));
+
+async function createKmeansPanel(request: APIRequestContext, page: Page, outputMode: 'alert_signal' | 'visualization') {
   const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
   const base = await datasourceByName(request, TESTDATA_DS_NAME);
   const uid = 'zoom-' + Date.now();
-  // TestData indexes its CSV wave by epoch, so polling a different range
-  // gets the very same observations, even across upstream chunk boundaries.
   const target = {
     refId: 'A',
     datasource: base,
@@ -225,7 +219,7 @@ test('auto interval changes with zoom and width while overlapping K-means signal
       {
         name: 'cpu',
         timeStep: 60,
-        valuesCSV: Array.from({ length: 239 }, (_, i) => (i < 4 ? 100 : 10 + (i % 13))).join(','),
+        valuesCSV: minuteWave.join(','),
       },
     ],
   };
@@ -250,7 +244,7 @@ test('auto interval changes with zoom and width while overlapping K-means signal
     targets: [target],
     historyTimeRange: { durationMs: 10800000 },
     detectIntervalMs: 60000,
-    outputMode: 'alert_signal',
+    outputMode,
     uniqueKeys: { dashboardUid: uid, panelId: 1, seriesRefId: 'A' },
   };
   const panel = {
@@ -267,7 +261,7 @@ test('auto interval changes with zoom and width while overlapping K-means signal
   expect(created.ok()).toBeTruthy();
   const { url } = await created.json();
   const end = Date.UTC(2025, 0, 10, 0, 37);
-  async function read(width: number, hours: number) {
+  async function readPanel(width: number, hours: number) {
     const start = end - hours * 3600000;
     await page.setViewportSize({ width, height: 850 });
     const response = page.waitForResponse(
@@ -279,7 +273,56 @@ test('auto interval changes with zoom and width while overlapping K-means signal
     expect(sent.detectIntervalMs).toBe(60000);
     const result = (await res.json()).results.A;
     expect(result.error).toBeUndefined();
-    const [times, flags] = result.frames[0].data.values as [number[], number[]];
+    expect(result.frames).toHaveLength(1);
+    return { start, sent, frame: result.frames[0] };
+  }
+  return { uid, model, end, readPanel };
+}
+
+test('K-means anomaly markers stay on the original observations in a 30-day auto-interval panel', async ({
+  request,
+  createDataSource,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await createAlert4MLDataSource(createDataSource);
+  await createTestDataSource(createDataSource);
+  const { uid, readPanel } = await createKmeansPanel(request, page, 'visualization');
+  try {
+    const { sent, frame } = await readPanel(1540, 30 * 24);
+    expect(sent.intervalMs).toBeGreaterThan(sent.detectIntervalMs);
+    expect(frame.schema.fields.map((field: { name: string }) => field.name)).toEqual(['Time', 'value', 'Anomaly']);
+    const [times, values, markers] = frame.data.values as [number[], Array<number | null>, Array<number | null>];
+    expect(times.length).toBeLessThan(30 * 24 * 60);
+    expect(values).toHaveLength(times.length);
+    expect(markers).toHaveLength(times.length);
+    expect(markers).toContain(100);
+    expect(markers).toContain(null);
+    markers.forEach((marker, i) => {
+      if (marker != null) {
+        const timestamp = times[i];
+        expect(values[i], `Line and marker differ at ${timestamp}`).toBe(marker);
+        // Both series must retain the raw sample, even if the bucket mean differs.
+        expect(marker, `Wrong observation at ${timestamp}`).toBe(minuteWave[(timestamp / 60_000) % minuteWave.length]);
+      }
+    });
+  } finally {
+    await request.delete('/api/dashboards/uid/' + uid);
+  }
+});
+
+test('auto interval changes with zoom and width while overlapping K-means signals stay identical', async ({
+  request,
+  createDataSource,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await createAlert4MLDataSource(createDataSource);
+  await createTestDataSource(createDataSource);
+  const { uid, model, end, readPanel } = await createKmeansPanel(request, page, 'alert_signal');
+  async function read(width: number, hours: number) {
+    const { start, sent, frame } = await readPanel(width, hours);
+    const [times, flags] = frame.data.values as [number[], number[]];
     expect(times).toEqual(Array.from({ length: hours * 60 }, (_, i) => start + i * 60000));
     expect(flags).toHaveLength(times.length);
     expect(flags.every((v) => v === 0 || v === 1)).toBeTruthy();
