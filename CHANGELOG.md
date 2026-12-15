@@ -1,4 +1,21 @@
 # Changelog
+# 0.6.1 (2026-12-15)
+
+### Bug fixes
+- Fix(render): preserve millisecond timestamps across detector outputs
+
+Align observed and fitted frames, including sparse anomaly markers. Round epoch seconds consistently with detection windows and cover all three detectors in Grafana zoom tests.
+- Fix(render): align K-means line values with downsampled anomaly markers
+
+### Features and enhancements
+- Chore(deps): upgrade perpetual to 2.6.2 and anofox-forecast to 0.23.0
+- Docs(perf): record Grafana forecast memory and latency comparisons
+- Perf(forecast): reuse hourly calendar features and avoid temporary result buffers
+- Perf(forecast): reuse intermediate block results without evicting the latest model
+- Perf(forecast): bound booster memory and restore seven-day panel coverage
+- Test(grafana): catch K-means marker drift on 30-day auto-interval panels
+- Ci(release): run Chromium on Ubuntu 24.04 and retry releases from an existing tag
+**Full Changelog**: https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/compare/v0.6.0...v0.6.1
 # 0.6.0 (2026-12-15)
 
 ### Bug fixes
