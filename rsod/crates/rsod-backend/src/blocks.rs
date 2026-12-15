@@ -6,6 +6,7 @@ use crate::history_cache::{self, MAX_UPSTREAM_POINTS_PER_CHUNK};
 use crate::tools::concat_frames;
 use crate::windows::Schedule;
 use grafana_plugin_sdk::data::Frame;
+use grafana_plugin_sdk::prelude::*;
 use hashlink::LinkedHashMap;
 use rsod_core::{Result, RsodError};
 
@@ -88,7 +89,32 @@ impl Parts {
                     .next()
                     .ok_or(RsodError::Validation("missing output frame"));
             }
-            concat_frames(&join(frames, len / 2)?, &join(frames, len - len / 2)?)
+            let mut left = join(frames, len / 2)?;
+            let mut right = join(frames, len - len / 2)?;
+            // K-means omits all-null anomaly fields. Add a nullable field
+            // only if another block in the same series contains an anomaly.
+            if left.fields().len() != right.fields().len() {
+                let (short, long) = if left.fields().len() < right.fields().len() {
+                    (&mut left, &right)
+                } else {
+                    (&mut right, &left)
+                };
+                let field = long
+                    .fields()
+                    .last()
+                    .filter(|f| {
+                        f.name == "Anomaly" && short.fields().len() + 1 == long.fields().len()
+                    })
+                    .ok_or_else(|| {
+                        RsodError::Preprocessing("inconsistent output columns".into())
+                    })?;
+                let mut empty = vec![None::<f64>; crate::frame_ops::frame_row_count(short)]
+                    .into_opt_field("Anomaly");
+                empty.config = field.config.clone();
+                empty.labels = field.labels.clone();
+                short.add_field(empty);
+            }
+            concat_frames(&left, &right)
         }
         self.frames
             .into_iter()
@@ -124,5 +150,24 @@ mod tests {
         assert!(blocks > 1);
         assert_eq!(cursor, end.timestamp_millis());
         assert!(block_end(&plan, from.timestamp_millis(), 100, 999990, false).is_err());
+    }
+
+    #[test]
+    fn a_single_anomalous_block_preserves_sparse_marker_alignment() {
+        let mut parts = Parts::default();
+        for i in 0..3 {
+            let mut frame = Frame::new("metric")
+                .with_field(vec![i as i64].into_field("Time"))
+                .with_field(vec![5.].into_field("Value"));
+            if i == 1 {
+                frame.add_field(vec![Some(5.)].into_opt_field("Anomaly"));
+            }
+            parts.push("metric".into(), frame).unwrap();
+        }
+        let frames = parts.finish().unwrap();
+        assert_eq!(
+            crate::frame_ops::field_f64s(&frames[0].fields()[2]).unwrap(),
+            [None, Some(5.), None]
+        );
     }
 }
