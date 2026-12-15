@@ -13,6 +13,19 @@ export const ALERT4ML_DS_NAME = 'alert4ml-e2e';
 export const TESTDATA_DS_NAME = 'testdata-e2e';
 export const KMEANS_DETECT_LABEL = 'K-means';
 
+export async function pluginMetrics(request: APIRequestContext) {
+  const res = await request.get('/api/plugins/' + ALERT4ML_DATA_SOURCE_TYPE + '/metrics');
+  expect(res.ok()).toBeTruthy();
+  const rows = (await res.text()).split('\n');
+  return (key: string) => {
+    const value = rows.find((x) => x.startsWith('alert4ml_' + key + ' '));
+    if (!value) {
+      throw new Error('Missing metric ' + key);
+    }
+    return Number(value.split(' ')[1]);
+  };
+}
+
 export function readE2EApiToken(): string {
   try {
     return fs.readFileSync(E2E_API_TOKEN_PATH, 'utf8').trim();

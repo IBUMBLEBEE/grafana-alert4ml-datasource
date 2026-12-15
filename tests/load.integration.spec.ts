@@ -6,6 +6,7 @@ import { ALERT4ML_DATA_SOURCE_TYPE } from '../src/types';
 import {
   createTestDataSource,
   GRAFANA_INTERNAL_URL,
+  pluginMetrics,
   readE2EApiToken,
   TESTDATA_DS_NAME,
   waitForDataSourceByName,
@@ -22,19 +23,6 @@ async function datasource(request: APIRequestContext, name: string) {
   expect(res.ok()).toBeTruthy();
   const { uid, type } = await res.json();
   return { uid, type };
-}
-
-async function metrics(request: APIRequestContext) {
-  const res = await request.get('/api/plugins/' + ALERT4ML_DATA_SOURCE_TYPE + '/metrics');
-  expect(res.ok()).toBeTruthy();
-  const rows = (await res.text()).split('\n');
-  return (key: string) => {
-    const value = rows.find((x) => x.startsWith('alert4ml_' + key + ' '));
-    if (!value) {
-      throw new Error('Missing metric ' + key);
-    }
-    return Number(value.split(' ')[1]);
-  };
 }
 
 type Source = Awaited<ReturnType<typeof datasource>>;
@@ -130,11 +118,11 @@ test('concurrent datasources isolate identical history and model keys', async ({
     sources.push(await datasource(request, name));
   }
   const query = workload(request, base, 1);
-  const before = await metrics(request);
+  const before = await pluginMetrics(request);
   const existing = new Set(archives());
   // The two requests differ only in the Alert4ML datasource identity.
   await Promise.all(sources.map((source) => query(source, 1)));
-  const cold = await metrics(request);
+  const cold = await pluginMetrics(request);
   expect(cold(misses) - before(misses)).toBe(2);
   expect(cold(trained) - before(trained)).toBe(2);
   if (dbProbe) {
@@ -146,7 +134,7 @@ test('concurrent datasources isolate identical history and model keys', async ({
     expect(a[1]).toEqual(b[1]);
   }
   await Promise.all(Array.from({ length: 16 }, (_, i) => query(sources[i % 2], 1)));
-  const hot = await metrics(request);
+  const hot = await pluginMetrics(request);
   expect(hot(trained)).toBe(cold(trained));
   expect(hot(reused) - cold(reused)).toBe(16);
   expect(hot(misses)).toBe(cold(misses));
@@ -185,10 +173,10 @@ test('concurrent Grafana queries stay within RSS, throughput, latency and cache 
   const source = await datasource(request, name);
   const query = workload(request, base, 100);
   const batch = () => Promise.all(Array.from({ length: 32 }, (_, i) => query(source, (i % 8) + 1)));
-  const cold = await metrics(request);
+  const cold = await pluginMetrics(request);
   await batch();
   const warm = pluginMemory();
-  const before = await metrics(request);
+  const before = await pluginMetrics(request);
   expect(before(misses) - cold(misses)).toBe(1);
   const times: number[] = [];
   const start = performance.now();
@@ -197,7 +185,7 @@ test('concurrent Grafana queries stay within RSS, throughput, latency and cache 
   }
   const qps = (times.length * 1000) / (performance.now() - start);
   const end = pluginMemory();
-  const after = await metrics(request);
+  const after = await pluginMetrics(request);
   times.sort((a, b) => a - b);
   const p95 = times[Math.ceil(times.length * 0.95) - 1];
   const p99 = times[Math.ceil(times.length * 0.99) - 1];

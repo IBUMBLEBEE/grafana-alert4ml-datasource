@@ -8,6 +8,7 @@ import {
   expectQueryBodyHealthy,
   KMEANS_DETECT_LABEL,
   openAlert4MLPanel,
+  pluginMetrics,
   selectComboboxByLabel,
   skipWithoutApiToken,
   TESTDATA_DS_NAME,
@@ -20,18 +21,6 @@ async function datasourceByName(request: APIRequestContext, name: string): Promi
   const response = await request.get(`/api/datasources/name/${encodeURIComponent(name)}`);
   expect(response.ok(), await response.text()).toBeTruthy();
   return (await response.json()) as GrafanaDataSource;
-}
-
-async function queryCounters(request: APIRequestContext, pluginId: string) {
-  const response = await request.get(`/api/plugins/${encodeURIComponent(pluginId)}/metrics`);
-  expect(response.ok(), await response.text()).toBeTruthy();
-  const metrics = await response.text();
-  const count = (name: string) => {
-    const line = metrics.split('\n').find((sample) => sample.startsWith(`alert4ml_${name}_seconds_count `));
-    expect(line, name).toBeDefined();
-    return Number(line?.split(' ')[1]);
-  };
-  return { queries: count('query_duration'), upstream: count('upstream_duration'), workers: count('worker_wait') };
 }
 
 test.describe('K-means end-to-end', () => {
@@ -84,7 +73,7 @@ test.describe('K-means end-to-end', () => {
 
     const alert4ml = await datasourceByName(request, ALERT4ML_DS_NAME);
     const base = await datasourceByName(request, TESTDATA_DS_NAME);
-    const before = await queryCounters(request, alert4ml.type);
+    const before = await pluginMetrics(request);
     const now = Math.floor(Date.now() / 60_000) * 60_000;
     const refId = 'A';
     const queryModel = {
@@ -153,10 +142,10 @@ test.describe('K-means end-to-end', () => {
     expect(signals.every((value) => value === null || value === 0 || value === 1)).toBe(true);
     expect(timestamps.slice(1).every((timestamp, index) => timestamp - timestamps[index] === 60_000)).toBe(true);
 
-    const after = await queryCounters(request, alert4ml.type);
-    expect(after.queries).toBeGreaterThan(before.queries);
-    expect(after.upstream).toBeGreaterThan(before.upstream);
-    expect(after.workers).toBeGreaterThan(before.workers);
+    const after = await pluginMetrics(request);
+    expect(after('query_duration_seconds_count')).toBeGreaterThan(before('query_duration_seconds_count'));
+    expect(after('upstream_duration_seconds_count')).toBeGreaterThan(before('upstream_duration_seconds_count'));
+    expect(after('worker_wait_seconds_count')).toBeGreaterThan(before('worker_wait_seconds_count'));
 
     // The short saved history must be extended for the two training windows.
     const v2Response = await request.post('/api/ds/query', {
@@ -287,11 +276,12 @@ async function createDetectionPanel(
     );
     await page.goto(url + '?from=' + start + '&to=' + end);
     const res = await response;
-    const sent = res.request().postDataJSON().queries[0];
+    const payload = res.request().postDataJSON();
+    const sent = payload.queries[0];
     expect(sent.detectIntervalMs).toBe(60000);
     const result = (await res.json()).results.A;
     expect(result.error).toBeUndefined();
-    return { start, sent, frames: result.frames };
+    return { start, sent, frames: result.frames, payload };
   }
   return { uid, model, end, readPanel };
 }
@@ -305,7 +295,7 @@ for (const detectType of ['kmeans', 'dynamics', 'forecast'] as const) {
       await createTestDataSource(createDataSource);
       const { uid, readPanel } = await createDetectionPanel(request, page, detectType, 'visualization');
       try {
-        const { sent, frames } = await readPanel(1540, 30 * 24);
+        const { sent, frames, payload } = await readPanel(1540, 30 * 24);
         expect(sent.intervalMs).toBeGreaterThan(sent.detectIntervalMs);
         const fitted = detectType !== 'kmeans';
         expect(frames).toHaveLength(fitted ? 2 : 1);
@@ -337,6 +327,23 @@ for (const detectType of ['kmeans', 'dynamics', 'forecast'] as const) {
             );
           }
         });
+
+        if (detectType === 'forecast') {
+          // A 30-day request spans multiple upstream blocks. Replaying their
+          // partial days must not overwrite the last persisted booster.
+          const trained = 'models_total{algorithm="forecast",event="trained"}';
+          const reused = 'models_total{algorithm="forecast",event="reused"}';
+          const before = await pluginMetrics(request);
+          const repeat = await request.post('/api/ds/query', { data: payload });
+          const refreshed = (await repeat.json()).results.A;
+          expect(refreshed.error).toBeUndefined();
+          const after = await pluginMetrics(request);
+          expect(after(trained)).toBe(before(trained));
+          expect(after(reused)).toBe(before(reused) + 1);
+          expect(after('detection_window_hits_total')).toBeGreaterThan(before('detection_window_hits_total'));
+          expect(refreshed.frames[0].data.values).toEqual(frames[0].data.values);
+          expect(refreshed.frames[1].data.values).toEqual(frames[1].data.values);
+        }
       } finally {
         await request.delete('/api/dashboards/uid/' + uid);
       }

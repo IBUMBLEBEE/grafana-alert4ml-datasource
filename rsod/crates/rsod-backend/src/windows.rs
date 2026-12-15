@@ -12,6 +12,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub struct Schedule {
     pub from: i64,
     pub to: i64,
+    /// Original evaluation end, retained when the pipeline slices this schedule.
+    pub query_end: i64,
     pub cadence: i64,
     pub history: i64,
 }
@@ -33,6 +35,7 @@ impl Schedule {
         let schedule = Self {
             from,
             to,
+            query_end: to,
             cadence,
             history,
         };
@@ -200,13 +203,21 @@ pub fn evaluate(
             storage: request.storage,
             cancelled: request.cancelled.clone(),
         };
-        if engine.name() == "forecast" && end < times.len() {
-            // Avoid replacing the most recent persisted booster during a replay.
+        // A block may end halfway through a model window. Only the tail of
+        // the entire forecast query may update the persisted booster.
+        let forecast_replay =
+            engine.name() == "forecast" && (plan.to < plan.query_end || end < times.len());
+        if forecast_replay {
             req.storage = None;
         }
-        // Only completed historical windows are cached. The live tail always
-        // runs, including publication of the latest model and readiness.
-        let key = if next < plan.to && !req.uuid.is_empty() {
+        // Fingerprinting the full prefix keeps a partial day's result distinct
+        // from a later evaluation that extends it or backfills observations.
+        let cacheable = if engine.name() == "forecast" {
+            forecast_replay
+        } else {
+            next < plan.to
+        };
+        let key = if cacheable && !req.uuid.is_empty() {
             fingerprint(&mut hash, current);
             Some(*hash.finalize().as_bytes())
         } else {
@@ -247,7 +258,18 @@ mod tests {
     const STEP: i64 = 300_000;
     const DAY: i64 = 86_400_000;
 
-    fn run(name: &str, from: i64, to: i64, mut change: Option<i64>, id: &str) -> DetectionResult {
+    fn run(name: &str, from: i64, to: i64, change: Option<i64>, id: &str) -> DetectionResult {
+        run_block(name, from, to, to, change, id)
+    }
+
+    fn run_block(
+        name: &str,
+        from: i64,
+        to: i64,
+        query_end: i64,
+        mut change: Option<i64>,
+        id: &str,
+    ) -> DetectionResult {
         crate::pipeline::assert_engines_registered();
         let engine = detector_by_name(name).unwrap();
         let params = match name {
@@ -259,7 +281,7 @@ mod tests {
         };
         let plan = DetectionQueryPlan::new(
             chrono::DateTime::from_timestamp_millis(from).unwrap(),
-            chrono::DateTime::from_timestamp_millis(to).unwrap(),
+            chrono::DateTime::from_timestamp_millis(query_end).unwrap(),
             if to - from > DAY { 3600000 } else { 1000 },
             STEP,
             STEP,
@@ -267,12 +289,13 @@ mod tests {
             800,
         )
         .unwrap();
-        let schedule = Schedule::new(
+        let mut schedule = Schedule::new(
             &plan,
             engine.anchor_interval_ms(&params).unwrap(),
             name == "kmeans",
         )
         .unwrap();
+        schedule.to = to;
         let start = schedule.start(STEP).unwrap().timestamp_millis();
         let split = ((from - start) / STEP) as usize;
         let times: Vec<_> = (start..=to)
@@ -335,6 +358,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partial_forecast_blocks_reuse_only_matching_observations() {
+        let start = 6 * DAY;
+        let block = |points, edit| {
+            run_block(
+                "forecast",
+                start,
+                start + points * STEP,
+                start + DAY,
+                edit,
+                "partial",
+            )
+        };
+        let first = block(12, None);
+        let hits = crate::metrics::WINDOW_HITS.get();
+        let repeat = block(12, None);
+        assert!(crate::metrics::WINDOW_HITS.get() > hits);
+        assert_eq!(first.values, repeat.values);
+        let extended = block(24, None);
+        assert_eq!(extended.timestamps.len(), 24);
+        assert_eq!(&extended.values[..12], &first.values);
+        let edited = block(12, Some(start + STEP));
+        assert_eq!(edited.observed_values[1], 1234.);
+        assert_eq!(edited.anomalies[1], 1.);
     }
 
     #[test]
