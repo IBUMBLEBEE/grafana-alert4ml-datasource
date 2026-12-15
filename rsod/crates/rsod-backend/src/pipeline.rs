@@ -31,6 +31,7 @@ use crate::tools::{
     max_data_points_for_range, series_index, split_frames, SeriesMatch,
 };
 use crate::uuid_util::UniqueKeysUuid;
+use crate::windows::Schedule;
 use rsod_storage::Storage;
 
 use rsod_core::{
@@ -40,9 +41,9 @@ use rsod_core::{
 
 // Forecast and baseline can also train models and access synchronous storage.
 static REGULAR_WORKERS: Semaphore = Semaphore::const_new(2);
-const KMEANS_BLOCKING_WORKERS: usize = 2;
-static KMEANS_WORKER_LIMIT: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(KMEANS_BLOCKING_WORKERS)));
+const DETECTOR_BLOCKING_WORKERS: usize = 2;
+static DETECTOR_WORKER_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(DETECTOR_BLOCKING_WORKERS)));
 
 struct CancellationGuard {
     flag: Arc<AtomicBool>,
@@ -378,15 +379,26 @@ async fn process_history_current_dual_query(
         .ok_or(RsodError::Validation("Unknown detect type"))?;
     let required = engine.minimum_history_ms(&query_json.hyper_params)?;
     let htr = HistoryTimeRange {
-        duration_ms: query_json.history_time_range.duration_ms.max(required),
+        duration_ms: effective_history_time_range(
+            query_json.history_time_range,
+            if required > 0 {
+                required
+            } else {
+                engine.default_history_duration_ms()
+            },
+        )
+        .duration_ms
+        .max(required),
     };
 
-    let (history_body, current_body, query_plan) = build_history_current_dual_query_bodies(
-        query,
-        query_json,
-        htr,
-        engine.default_detect_interval_ms(),
-    )?;
+    let (history_body, current_body, query_plan, schedule) =
+        build_history_current_dual_query_bodies(
+            query,
+            query_json,
+            htr,
+            engine.default_detect_interval_ms(),
+            engine.anchor_interval_ms(&query_json.hyper_params)?,
+        )?;
 
     let hist_rsp = history_cache::get_or_fetch_chunked(client, &history_body)
         .await
@@ -419,6 +431,7 @@ async fn process_history_current_dual_query(
     };
 
     let mut new_frames = Vec::new();
+    let mut observed = Vec::new();
     let history_index = series_index(hist_frames);
     for f in &cur_frames {
         if f.fields().is_empty() {
@@ -455,11 +468,11 @@ async fn process_history_current_dual_query(
         let hyper_params = query_json.hyper_params.clone();
         let interval_ms = current_body.interval_ms;
         let wait = crate::metrics::WORKER_WAIT.start_timer();
-        let permit = KMEANS_WORKER_LIMIT
+        let permit = DETECTOR_WORKER_LIMIT
             .clone()
             .acquire_owned()
             .await
-            .classify(ErrorKind::Internal, "acquire K-means worker")?;
+            .classify(ErrorKind::Internal, "acquire detector worker")?;
         wait.observe_duration();
         let mut cancellation_guard = CancellationGuard::new();
         let cancelled = cancellation_guard.flag();
@@ -475,7 +488,7 @@ async fn process_history_current_dual_query(
                 interval_ms,
                 cancelled: Some(cancelled),
             };
-            ml_call(|| engine.detect(&req))
+            ml_call(|| crate::windows::evaluate(engine, &req, schedule))
         })
         .await;
         cancellation_guard.disarm();
@@ -483,20 +496,26 @@ async fn process_history_current_dual_query(
             if e.is_cancelled() {
                 RsodError::Cancelled
             } else {
-                RsodError::external(ErrorKind::Internal, "K-means worker failed", e)
+                RsodError::external(ErrorKind::Internal, "detector worker failed", e)
             }
         })?;
-        let DetectOutput { mut result, method } = detected??;
+        let Some(DetectOutput { mut result, method }) = detected?? else {
+            continue;
+        };
         if let Some(diagnostics) = &result.diagnostics {
             crate::metrics::readiness(&diagnostics.readiness);
         }
-        if method == rsod_core::DetectionMethod::Clustering
-            && query_json.render_mode() != RenderMode::AlertSignal
+        if query_json.render_mode() != RenderMode::AlertSignal
             && query_plan.display_interval_ms > query_plan.detect_interval_ms
         {
             result = aggregate_detection_for_display(&result, query_plan.display_interval_ms)?;
         }
 
+        if query_json.render_mode() == RenderMode::Visualization
+            && method != rsod_core::DetectionMethod::Clustering
+        {
+            observed.push(crate::render::observed_frame(f, &result));
+        }
         let series_name = series_display_name(f, &query_json.series_label);
         new_frames.push(render_detection(
             f,
@@ -507,7 +526,7 @@ async fn process_history_current_dual_query(
             query_json.render_mode(),
         )?);
     }
-    Ok((new_frames, cur_frames))
+    Ok((new_frames, observed))
 }
 
 /// Build fixed-resolution history/current upstream query bodies.
@@ -521,7 +540,8 @@ fn build_history_current_dual_query_bodies(
     query_json: &Alert4MLQueryJson,
     htr: HistoryTimeRange,
     default_detect_interval_ms: i64,
-) -> rsod_core::Result<(ProxyQueryBody, ProxyQueryBody, DetectionQueryPlan)> {
+    cadence: i64,
+) -> rsod_core::Result<(ProxyQueryBody, ProxyQueryBody, DetectionQueryPlan, Schedule)> {
     let requested_from = query.time_range.from;
     let requested_to = query.time_range.to;
     if requested_to < requested_from {
@@ -541,15 +561,10 @@ fn build_history_current_dual_query_bodies(
 
     let panel_from = plan.eval_range.from;
     let panel_to = plan.eval_range.to;
-    let history_from = plan.context_range.from;
-    let hist_max_dp = max_data_points_for_range(
-        history_from,
-        panel_from,
-        history_interval,
-        query.max_data_points,
-    );
-    let cur_max_dp =
-        max_data_points_for_range(panel_from, panel_to, panel_interval, query.max_data_points);
+    let schedule = Schedule::new(&plan, cadence, query_json.detect_type == "kmeans")?;
+    let history_from = schedule.start(panel_interval)?;
+    let hist_max_dp = max_data_points_for_range(history_from, panel_from, history_interval, 0);
+    let cur_max_dp = max_data_points_for_range(panel_from, panel_to, panel_interval, 0);
 
     let hist_targets = build_targets_with_interval(
         &query_json.targets,
@@ -582,6 +597,7 @@ fn build_history_current_dual_query_bodies(
             interval_ms: panel_interval,
         },
         plan,
+        schedule,
     ))
 }
 

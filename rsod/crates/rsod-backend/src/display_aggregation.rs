@@ -12,7 +12,10 @@ pub fn aggregate_detection_for_display(
         ));
     }
     let n = input.timestamps.len();
-    if input.anomalies.len() != n
+    if input.values.len() != n
+        || input.lower_bound.as_ref().is_some_and(|v| v.len() != n)
+        || input.upper_bound.as_ref().is_some_and(|v| v.len() != n)
+        || input.anomalies.len() != n
         || input.observed_values.len() != n
         || input.scores.as_ref().is_some_and(|v| v.len() != n)
         || input.validity.as_ref().is_some_and(|v| v.len() != n)
@@ -34,6 +37,8 @@ pub fn aggregate_detection_for_display(
     let mut out_scores = Vec::new();
     let mut out_validity = Vec::new();
 
+    let mut lower = input.lower_bound.as_ref().map(|_| Vec::new());
+    let mut upper = input.upper_bound.as_ref().map(|_| Vec::new());
     let mut start = 0usize;
     while start < n {
         let bucket = input.timestamps[start].div_euclid(display_interval_ms);
@@ -48,6 +53,7 @@ pub fn aggregate_detection_for_display(
         let mut any_invalid = false;
         let mut any_anomaly = false;
         let mut max_score = f64::NAN;
+        let mut selected = start;
         let mut representative = f64::NAN;
         let mut representative_score = f64::NEG_INFINITY;
         let mut representative_timestamp = bucket * display_interval_ms;
@@ -75,6 +81,7 @@ pub fn aggregate_detection_for_display(
                     f64::NEG_INFINITY
                 };
                 if !representative.is_finite() || comparable_score > representative_score {
+                    selected = index;
                     representative = observed;
                     representative_score = comparable_score;
                     representative_timestamp = input.timestamps[index];
@@ -92,7 +99,33 @@ pub fn aggregate_detection_for_display(
         } else {
             f64::NAN
         };
-        values.push(mean);
+        // For fitted detectors use the same row for an anomaly and its
+        // bounds. In ordinary buckets average each numerical column.
+        let summarize = |column: &[f64]| {
+            if any_anomaly {
+                return column[selected];
+            }
+            let mut total = 0.;
+            let mut count = 0;
+            for &v in &column[start..end] {
+                if v.is_finite() {
+                    total += v;
+                    count += 1;
+                }
+            }
+            total / count as f64
+        };
+        if let (Some(dst), Some(src)) = (&mut lower, &input.lower_bound) {
+            dst.push(summarize(src));
+        }
+        if let (Some(dst), Some(src)) = (&mut upper, &input.upper_bound) {
+            dst.push(summarize(src));
+        }
+        values.push(if lower.is_some() || upper.is_some() {
+            summarize(&input.values)
+        } else {
+            mean
+        });
         observed_values.push(if any_anomaly { representative } else { mean });
         anomalies.push(if bucket_valid && any_anomaly {
             1.0
@@ -112,8 +145,8 @@ pub fn aggregate_detection_for_display(
         scores: Some(out_scores),
         validity: Some(out_validity),
         diagnostics: input.diagnostics.clone(),
-        upper_bound: None,
-        lower_bound: None,
+        upper_bound: upper,
+        lower_bound: lower,
     })
 }
 
@@ -159,5 +192,26 @@ mod tests {
         assert_eq!(output.validity, Some(vec![false]));
         assert_eq!(output.values, vec![1.0]);
         assert_eq!(output.scores, Some(vec![1.0]));
+    }
+
+    #[test]
+    fn prediction_bounds_follow_anomaly_and_are_averaged_in_normal_buckets() {
+        let input = DetectionResult {
+            timestamps: vec![0, 60000, 120000, 180000],
+            values: vec![3., 5., 8., 9.],
+            observed_values: vec![4., 6., 8., 88.],
+            anomalies: vec![0., 0., 0., 1.],
+            lower_bound: Some(vec![1., 3., 6., 7.]),
+            upper_bound: Some(vec![5., 7., 10., 11.]),
+            scores: None,
+            validity: None,
+            diagnostics: None,
+        };
+        let out = aggregate_detection_for_display(&input, 120000).unwrap();
+        assert_eq!(out.values, [4., 9.]);
+        assert_eq!(out.observed_values, [5., 88.]);
+        assert_eq!(out.lower_bound.unwrap(), [2., 7.]);
+        assert_eq!(out.upper_bound.unwrap(), [6., 11.]);
+        assert_eq!(out.timestamps, [0, 180000]);
     }
 }

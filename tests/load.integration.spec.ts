@@ -39,7 +39,9 @@ async function metrics(request: APIRequestContext) {
 
 type Source = Awaited<ReturnType<typeof datasource>>;
 function workload(request: APIRequestContext, base: Source, seriesCount: number) {
-  const now = Math.floor(Date.now() / 60000) * 60000;
+  // Keep this reuse benchmark within one aligned model window. TestData
+  // regenerates random observations on every uncached current fetch.
+  const now = Math.floor(Date.now() / 3600000) * 3600000;
   const target = { refId: 'A', datasource: base, scenarioId: 'random_walk', seriesCount };
   const model = {
     refId: 'A',
@@ -48,7 +50,7 @@ function workload(request: APIRequestContext, base: Source, seriesCount: number)
     detectType: 'kmeans',
     hyperParams: {
       trainWindowSecs: 3600,
-      retrainEverySecs: 1800,
+      retrainEverySecs: 3600,
       maxModels: 2,
       minModelsForAlert: 2,
       minTrainVectors: 20,

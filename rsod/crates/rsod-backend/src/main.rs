@@ -24,6 +24,7 @@ mod query_memory;
 mod render;
 mod tools;
 mod uuid_util;
+mod windows;
 
 use plugin::PluginService;
 

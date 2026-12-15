@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 rsod-core.workspace = true
+blake3 = "1"
+bytemuck = "1"
 rsod-utils.workspace = true
 serde.workspace = true
 serde_json.workspace = true

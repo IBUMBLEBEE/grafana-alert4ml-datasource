@@ -32,6 +32,26 @@ fn color_config(fixed: &str) -> ColorConfig {
     color
 }
 
+/// The observation and its fitted bounds share the same display timestamp.
+pub fn observed_frame(source: &Frame, det: &DetectionResult) -> Frame {
+    let times: Vec<_> = det
+        .timestamps
+        .iter()
+        .map(|t| DateTime::<Utc>::from_timestamp_millis(*t).unwrap_or_default())
+        .collect();
+    let name = crate::frame_ops::value_field_name(source).unwrap_or("Value");
+    let mut field = det.observed_values.clone().into_field(name);
+    if let Some(original) = source.fields().iter().find(|f| f.name == name) {
+        field.labels = original.labels.clone();
+        field.config = original.config.clone();
+    }
+    let mut frame = Frame::new(source.name.clone())
+        .with_field(times.into_field("Time"))
+        .with_field(field);
+    frame.meta = Some(timeseries_wide_meta());
+    frame
+}
+
 /// Build a wide frame from a `DetectionResult`, with columns in the Go FFI
 /// output order: time (ms → seconds-truncated DateTime), value column,
 /// lower_bound, upper_bound, anomaly.

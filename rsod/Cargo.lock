@@ -4219,9 +4219,12 @@ dependencies = [
 name = "rsod-backend"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "bytemuck",
  "chrono",
  "futures-util",
  "grafana-plugin-sdk",
+ "hashlink",
  "postgres",
  "prometheus",
  "regex",
@@ -4287,6 +4290,8 @@ dependencies = [
 name = "rsod-forecaster"
 version = "0.1.3"
 dependencies = [
+ "blake3",
+ "bytemuck",
  "chrono",
  "inventory",
  "perpetual",

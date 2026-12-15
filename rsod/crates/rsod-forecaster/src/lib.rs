@@ -82,11 +82,15 @@ impl Default for ForecasterOptions {
 fn load_model_from_db(
     storage: &dyn ModelStorage,
     uuid: &str,
+    fingerprint: &blake3::Hash,
 ) -> rsod_core::Result<PerpetualBooster> {
     let bytes = storage
         .load(uuid)?
         .ok_or_else(|| RsodError::ModelNotFound(uuid.to_owned()))?;
-    let json = std::str::from_utf8(&bytes).classify(ErrorKind::Model, "decode forecast model")?;
+    let payload = bytes
+        .strip_prefix(fingerprint.as_bytes().as_slice())
+        .ok_or_else(|| RsodError::ModelNotFound(uuid.to_owned()))?;
+    let json = std::str::from_utf8(payload).classify(ErrorKind::Model, "decode forecast model")?;
     PerpetualBooster::from_json(json).classify(ErrorKind::Model, "load forecast model")
 }
 
@@ -318,7 +322,7 @@ pub fn forecast_with_storage(
         ));
     }
     let model_key = format!(
-        "forecast:v2:{n_lags}:{:?}:{}",
+        "forecast:v3:{n_lags}:{:?}:{}",
         options.periods, options.uuid
     );
     let (history_features, data_features, width) =
@@ -327,7 +331,14 @@ pub fn forecast_with_storage(
     let matrix = Matrix::new(&data_features, data.len(), width);
     let matrix_history = Matrix::new(&history_features, history_data.len(), width);
 
-    let model = if let Some(model) = storage.and_then(|db| load_model_from_db(db, &model_key).ok())
+    // One replaceable slot per model. Backfills and different anchors must
+    // invalidate the booster even when all query options are unchanged.
+    let mut hash = blake3::Hasher::new();
+    hash.update(bytemuck::cast_slice(history_data.timestamps));
+    hash.update(bytemuck::cast_slice(history_data.values));
+    let fingerprint = hash.finalize();
+    let model = if let Some(model) =
+        storage.and_then(|db| load_model_from_db(db, &model_key, &fingerprint).ok())
     {
         MODEL_USAGE.record_reuse();
         model
@@ -353,7 +364,10 @@ pub fn forecast_with_storage(
             let json = model
                 .json_dump()
                 .classify(ErrorKind::Model, "serialize forecast model")?;
-            db.save(&model_key, json.as_bytes())?;
+            db.save(
+                &model_key,
+                &[fingerprint.as_bytes().as_slice(), json.as_bytes()].concat(),
+            )?;
         }
         model
     };

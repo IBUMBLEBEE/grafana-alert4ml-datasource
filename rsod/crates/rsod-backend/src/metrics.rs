@@ -37,6 +37,13 @@ pub static UPSTREAM_WAIT: LazyLock<Histogram> = LazyLock::new(|| {
     )
 });
 
+pub static WINDOW_HITS: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "alert4ml_detection_window_hits_total",
+        "Historical detector windows reused after input verification.",
+    )
+    .unwrap()
+});
 pub static MEMORY_BUSY: LazyLock<IntCounter> = LazyLock::new(|| {
     IntCounter::new(
         "alert4ml_query_memory_busy_total",
@@ -128,7 +135,8 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
         "Estimated bytes reserved for HTTP buffers and in-flight query inputs.",
     )?;
     memory.set(crate::query_memory::used() as i64);
-    let collectors: [&dyn Collector; 12] = [
+    let collectors: [&dyn Collector; 13] = [
+        &*WINDOW_HITS,
         &*QUERY,
         &*UPSTREAM,
         &*WORKER_WAIT,

@@ -78,7 +78,7 @@ pub trait Detector: Send + Sync {
 
     /// How the backend must fetch upstream data for this engine.
     fn query_kind(&self) -> QueryKind {
-        QueryKind::Single
+        QueryKind::HistoryCurrentDual
     }
 
     /// Default history lookback in milliseconds when the panel omits
@@ -95,10 +95,14 @@ pub trait Detector: Send + Sync {
         Ok(0)
     }
 
+    /// Model boundaries are relative to the Unix epoch, independent of zoom.
+    fn anchor_interval_ms(&self, _params: &Value) -> crate::Result<i64> {
+        Ok(86_400_000)
+    }
+
     /// Fixed detector input interval used when the query omits one.
-    /// Zero keeps the Grafana panel-derived interval for legacy detectors.
     fn default_detect_interval_ms(&self) -> i64 {
-        0
+        60_000
     }
 
     /// Run detection for one series.

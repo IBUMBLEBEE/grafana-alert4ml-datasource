@@ -579,6 +579,10 @@ impl Detector for KmeansEngine {
         Ok(options.history_duration_ms(DEFAULT_DETECT_INTERVAL_MS))
     }
 
+    fn anchor_interval_ms(&self, params: &Value) -> rsod_core::Result<i64> {
+        Ok(parse_kmeans_hyper_params(params)?.retrain_every_secs * 1000)
+    }
+
     fn default_detect_interval_ms(&self) -> i64 {
         DEFAULT_DETECT_INTERVAL_MS
     }
