@@ -9,7 +9,8 @@ interface Props {
 }
 
 export const Kmeans: React.FC<Props> = ({ params, onParamsChange }) => {
-  const v2 = { ...DEFAULT_KMEANS_V2, ...params.v2 };
+  // Saved V2 queries without noiseFilter retain their previous decisions.
+  const v2 = { ...DEFAULT_KMEANS_V2, noiseFilter: false, ...params.v2 };
   const updateV2 = (patch: Partial<KmeansV2Params>) => onParamsChange({ ...params, v2: { ...v2, ...patch } });
   const control = (
     label: string,
@@ -153,6 +154,18 @@ export const Kmeans: React.FC<Props> = ({ params, onParamsChange }) => {
             />
           </InlineField>
           {v2.vote !== 'majority' && v2.vote !== 'unanimous' && control('Required share (%)', 'quorumPercent', 1, 100)}
+          {v2.profile !== 'legacy' && (
+            <InlineField
+              label="Reduce false positives"
+              tooltip="Suppress repeated daily patterns and sustained changes in baseline. This can delay or miss real incidents."
+            >
+              <InlineSwitch
+                aria-label="Reduce false positives"
+                value={v2.noiseFilter}
+                onChange={(event) => updateV2({ noiseFilter: event.currentTarget.checked })}
+              />
+            </InlineField>
+          )}
           <InlineField
             label="Allow partial alerts"
             tooltip="Permit valid signals with at least two thirds of the required model count."

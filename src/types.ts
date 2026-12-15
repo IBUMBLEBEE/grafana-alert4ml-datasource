@@ -121,6 +121,7 @@ export interface KmeansV2Params {
   vote: 'unanimous' | 'majority' | 'quorum' | 'percentile' | 'weighted';
   quorumPercent: number;
   partialReady: boolean;
+  noiseFilter: boolean;
   confirmPoints: number;
   windowPoints: number;
   recoveryPoints: number;
@@ -134,6 +135,7 @@ export const DEFAULT_KMEANS_V2: KmeansV2Params = {
   vote: 'quorum',
   quorumPercent: 75,
   partialReady: false,
+  noiseFilter: true,
   confirmPoints: 1,
   windowPoints: 1,
   recoveryPoints: 1,

@@ -42,5 +42,9 @@ test('smoke: K-means hyperparameters are visible', async ({ panelEditPage, creat
   await expect(row.getByText('Persist models')).toBeVisible();
   await page.getByLabel('K-means V2', { exact: true }).click({ force: true });
   await expect(row.getByText('Feature profile', { exact: true })).toBeVisible();
+  const filter = page.getByLabel('Reduce false positives', { exact: true });
+  await expect(filter).toBeChecked();
+  await filter.click({ force: true });
+  await expect(filter).not.toBeChecked();
   await expect(row.getByText('Model voting', { exact: true })).toBeVisible();
 });
