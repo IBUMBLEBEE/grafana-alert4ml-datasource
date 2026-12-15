@@ -113,18 +113,18 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
   const onDetectIntervalChange = (opt: ComboboxOption<number>) => {
     const ms = typeof opt.value === 'number' ? opt.value : 60_000;
     update({
-      detectIntervalMs: detectType === Alert4MLDetectType.Kmeans ? Math.max(ms, 1) : ms > 0 ? ms : undefined,
+      detectIntervalMs: ms,
     });
   };
 
   const detectIntervalOptions: Array<ComboboxOption<number>> = useMemo(
     () =>
-      DETECT_INTERVAL_OPTIONS.filter((o) => detectType !== Alert4MLDetectType.Kmeans || o.value !== 0).map((o) => ({
+      DETECT_INTERVAL_OPTIONS.map((o) => ({
         label: o.label ?? String(o.value),
         value: o.value as number,
         description: o.description,
       })),
-    [detectType]
+    []
   );
 
   const historyDurationMs = historyTimeRange?.durationMs ?? DEFAULT_TIME_RANGE.durationMs;
@@ -203,11 +203,7 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
           />
         </InlineField>
       </Stack>
-      <InlineField
-        label="History TimeRange"
-        labelWidth={20}
-        tooltip="How far back before the panel start to fetch training/history data. Relative lookback only — the window always ends at the panel's from time."
-      >
+      <InlineField label="History TimeRange" labelWidth={20} tooltip="Training history before each model anchor.">
         <Combobox
           options={historyTimeRangeOptions}
           onChange={onHistoryDurationChange}
@@ -225,20 +221,34 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
         <InlineField
           label="Detect Interval"
           labelWidth={16}
-          tooltip={
-            detectType === Alert4MLDetectType.Kmeans
-              ? 'K-means training and inference use this fixed step. Panel zoom only changes display aggregation.'
-              : "Fixed upstream scrape step for detection. Auto keeps Grafana's panel $__interval."
-          }
+          tooltip="All detectors use this fixed step. Panel zoom only changes display aggregation."
         >
           <Combobox
             options={detectIntervalOptions}
             onChange={onDetectIntervalChange}
-            value={query.detectIntervalMs ?? (detectType === Alert4MLDetectType.Kmeans ? 60_000 : 0)}
+            value={query.detectIntervalMs || 60_000}
             width={18}
           />
         </InlineField>
-      </Stack>{' '}
+        {query.targets.some((t) => t.datasource?.type === 'prometheus') && (
+          <InlineField
+            label="Scrape interval"
+            tooltip="Used for Prometheus rate windows. Min step takes priority. Auto reads the datasource setting."
+          >
+            <Combobox<number>
+              options={[
+                { label: 'Auto', value: 0 },
+                { label: '5s', value: 5000 },
+                { label: '10s', value: 10000 },
+                ...detectIntervalOptions,
+              ]}
+              value={query.scrapeIntervalMs ?? 0}
+              onChange={({ value }) => update({ scrapeIntervalMs: value || undefined })}
+              width={18}
+            />
+          </InlineField>
+        )}
+      </Stack>
       <Collapse
         label="Hyperparameter Settings"
         isOpen={isHyperParamsOpen}

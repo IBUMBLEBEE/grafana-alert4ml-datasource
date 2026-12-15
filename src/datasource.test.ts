@@ -1,6 +1,6 @@
 import { CoreApp } from '@grafana/data';
 
-import { DataSource, pinKmeansIntervalMacros } from './datasource';
+import { DataSource, interpolateTargets } from './datasource';
 import { Alert4MLDetectType, Alert4MLOutputMode, DEFAULT_KMEANS_PARAMS } from './types';
 
 describe('DataSource default query', () => {
@@ -35,23 +35,9 @@ describe('DataSource default query', () => {
   });
 });
 
-describe('K-means fixed interval macros', () => {
-  it('pins interval and rate macros before Grafana can expand them from panel width', () => {
-    const targets = JSON.stringify({
-      expr: 'rate(http_requests_total[$__rate_interval]) / $__interval_ms',
-      legend: '${__interval} ${__rate_interval_ms}',
-    });
-
-    const pinned = JSON.parse(pinKmeansIntervalMacros(targets, 60_000));
-
-    expect(pinned.expr).toBe('rate(http_requests_total[240000ms]) / 60000');
-    expect(pinned.legend).toBe('60000ms 240000');
-  });
-
-  it('changes only with the configured detection interval', () => {
-    const target = JSON.stringify({ expr: 'sum(rate(x[$__rate_interval])) by (job) / $__interval' });
-
-    expect(pinKmeansIntervalMacros(target, 300_000)).toContain('1200000ms');
-    expect(pinKmeansIntervalMacros(target, 300_000)).toContain('/ 300000ms');
-  });
+it('defers detector macros while expanding dashboard variables', () => {
+  const expr =
+    'rate(x{job="$job"}[$__rate_interval]) / ${__interval_ms} $__interval ${__rate_interval_ms} $__interval_extra';
+  const actual = interpolateTargets(expr, (s) => s.replace('$job', 'db').replace(/\$\{?__\w+\}?/g, 'panel'));
+  expect(actual).toBe('rate(x{job="db"}[$__rate_interval]) / ${__interval_ms} $__interval ${__rate_interval_ms} panel');
 });

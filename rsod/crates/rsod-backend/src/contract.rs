@@ -7,7 +7,7 @@
 
 use serde::{de::Error as _, Deserialize, Deserializer};
 
-const DEFAULT_KMEANS_DETECT_INTERVAL_MS: i64 = 60_000;
+const DEFAULT_DETECT_INTERVAL_MS: i64 = 60_000;
 
 /// Public output contract selected by the query editor.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -66,8 +66,9 @@ pub struct Alert4MLQueryJson {
     /// When `> 0`, overrides Grafana's panel-derived `$__interval` so history
     /// resolution (and therefore detection results) stay stable across zoom.
     /// K-means defaults an omitted field to 60 seconds and rejects an explicit
-    /// non-positive value. Other detectors retain the legacy `0` default.
+    /// non-positive value. Legacy Auto also defaults to one minute.
     pub detect_interval_ms: i64,
+    pub scrape_interval_ms: Option<i64>,
     pub unique_keys: UniqueKeys,
 }
 
@@ -98,17 +99,23 @@ impl<'de> Deserialize<'de> for Alert4MLQueryJson {
             history_time_range: HistoryTimeRange,
             #[serde(rename = "detectIntervalMs", default)]
             detect_interval_ms: Option<i64>,
+            #[serde(rename = "scrapeIntervalMs", default)]
+            scrape_interval_ms: Option<i64>,
             #[serde(rename = "uniqueKeys", default)]
             unique_keys: UniqueKeys,
         }
 
         let wire = WireQuery::deserialize(deserializer)?;
         let detect_interval_ms = match (wire.detect_type.as_str(), wire.detect_interval_ms) {
-            (constant::DETECT_TYPE_KMEANS, None) => DEFAULT_KMEANS_DETECT_INTERVAL_MS,
+            (constant::DETECT_TYPE_KMEANS, None) => DEFAULT_DETECT_INTERVAL_MS,
             (constant::DETECT_TYPE_KMEANS, Some(value)) if value <= 0 => {
                 return Err(D::Error::custom(
                     "K-means detectIntervalMs must be a positive integer",
                 ));
+            }
+            ("dynamics" | "forecast", None | Some(0)) => DEFAULT_DETECT_INTERVAL_MS,
+            (_, Some(value)) if value < 0 => {
+                return Err(D::Error::custom("negative detectIntervalMs"))
             }
             (_, Some(value)) => value,
             (_, None) => 0,
@@ -125,6 +132,7 @@ impl<'de> Deserialize<'de> for Alert4MLQueryJson {
             series_label: wire.series_label,
             history_time_range: wire.history_time_range,
             detect_interval_ms,
+            scrape_interval_ms: wire.scrape_interval_ms,
             unique_keys: wire.unique_keys,
         })
     }
@@ -215,7 +223,7 @@ mod tests {
         let bare = serde_json::json!({ "detectType": "forecast" });
         let q: Alert4MLQueryJson = serde_json::from_value(bare).expect("must parse");
         assert_eq!(q.series_label, "");
-        assert_eq!(q.detect_interval_ms, 0);
+        assert_eq!(q.detect_interval_ms, 60_000);
     }
 
     #[test]
@@ -248,8 +256,8 @@ mod tests {
 
         let legacy_non_kmeans: Alert4MLQueryJson =
             serde_json::from_value(serde_json::json!({ "detectType": "forecast" }))
-                .expect("legacy non-K-means query must retain its unset interval");
-        assert_eq!(legacy_non_kmeans.detect_interval_ms, 0);
+                .expect("old panels migrate to a fixed one-minute grid");
+        assert_eq!(legacy_non_kmeans.detect_interval_ms, 60_000);
     }
 
     #[test]

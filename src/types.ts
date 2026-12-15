@@ -105,9 +105,8 @@ export const HISTORY_TIME_RANGE_OPTIONS: Array<SelectableValue<number>> = [
   { label: 'Last 90 days', value: 90 * 24 * 60 * 60 * 1000, description: 'Matches dynamics Weekly lookback default' },
 ];
 
-/** Fixed detect scrape step presets (ms). `0` = follow Grafana panel `$__interval`. */
+/** Fixed detection steps in milliseconds. */
 export const DETECT_INTERVAL_OPTIONS: Array<SelectableValue<number>> = [
-  { label: 'Auto (panel)', value: 0, description: 'Follow Grafana $__interval (changes with zoom)' },
   { label: '15s', value: 15_000 },
   { label: '30s', value: 30_000 },
   { label: '1m', value: 60_000 },
@@ -253,13 +252,10 @@ export interface Alert4MLQuery extends DataQuery {
   hyperParams: DynamicsParams | ForecastParams | KmeansParams;
   targets: DataQuery[];
   historyTimeRange: HistoryDuration;
-  /**
-   * Fixed upstream query step for detection (milliseconds). K-means defaults
-   * to 60s and never follows panel zoom; legacy detectors may omit it.
-   * overrides Grafana's panel `$__interval` so history resolution stays stable
-   * across time-range zoom. Omit / 0 = use the panel interval.
-   */
+  /** Fixed detector step, independent of the panel resolution. */
   detectIntervalMs?: number;
+  /** Optional Prometheus scrape interval override for rate windows. */
+  scrapeIntervalMs?: number;
   /** Controls whether the query returns chart data or a Grafana Alerting signal. */
   outputMode?: Alert4MLOutputMode;
   /** @deprecated Kept on the wire so existing dashboards retain their old points-only view. */

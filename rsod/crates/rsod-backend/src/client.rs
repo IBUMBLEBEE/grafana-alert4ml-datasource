@@ -182,6 +182,39 @@ impl GrafanaClient {
             .into_checked()
     }
 
+    pub async fn scrape_interval(&self, uid: &str) -> rsod_core::Result<Option<String>> {
+        let mut url = self.url("api/datasources/uid")?;
+        url.path_segments_mut()
+            .map_err(|_| RsodError::Validation("invalid Grafana base URL"))?
+            .push(uid);
+        let response = self
+            .http()?
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(http_error)?;
+        let mut response = checked_response(response)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            if bytes.len() + chunk.len() > 1_048_576 {
+                return Err(RsodError::BudgetExceeded(
+                    "datasource settings exceed 1 MiB".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let settings: Value = serde_json::from_slice(&bytes).classify(
+            ErrorKind::Upstream { status: None },
+            "decode datasource settings",
+        )?;
+        Ok(settings
+            .pointer("/jsonData/timeInterval")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
+    }
+
     /// GET /api/login/ping — health check against the configured Grafana.
     pub async fn login_ping(&self) -> rsod_core::Result<()> {
         let response = self

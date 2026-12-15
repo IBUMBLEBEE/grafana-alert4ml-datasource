@@ -146,7 +146,7 @@ pub async fn process_query(
 ) -> rsod_core::Result<backend::DataResponse> {
     let ref_id = query.ref_id.clone();
 
-    let query_json: Alert4MLQueryJson = serde_json::from_value(query.query.clone())
+    let mut query_json: Alert4MLQueryJson = serde_json::from_value(query.query.clone())
         .classify(ErrorKind::InvalidConfig, "Failed to parse query JSON")?;
 
     if query_json.detect_type == crate::contract::constant::DETECT_TYPE_FUNNEL_LEGACY {
@@ -158,6 +158,7 @@ pub async fn process_query(
     let engine = detector_by_name(&query_json.detect_type)
         .ok_or(RsodError::Validation("Unknown detect type"))?;
 
+    crate::intervals::resolve(client, &mut query_json).await?;
     if engine.query_kind() == QueryKind::HistoryCurrentDual {
         let (new_frames, current_frames) =
             process_history_current_dual_query(client, &query, &query_json).await?;
@@ -853,6 +854,7 @@ mod tests {
             series_label: "custom-label".to_string(),
             history_time_range: htr,
             detect_interval_ms: 0,
+            scrape_interval_ms: None,
             unique_keys: Default::default(),
         };
 

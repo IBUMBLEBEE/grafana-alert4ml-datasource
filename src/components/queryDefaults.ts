@@ -13,14 +13,14 @@ import {
 export function modelDefaults(type: string) {
   if (type === Alert4MLBaselineDetectType.Dynamics) {
     return {
-      detectIntervalMs: undefined,
+      detectIntervalMs: 60_000,
       hyperParams: { ...DEFAULT_DYNAMICS_PARAMS },
       historyTimeRange: { ...DEFAULT_BASELINE_HISTORY },
     };
   }
   if (type === Alert4MLDetectType.Forecast) {
     return {
-      detectIntervalMs: undefined,
+      detectIntervalMs: 60_000,
       hyperParams: { ...DEFAULT_FORECAST_PARAMS },
       historyTimeRange: { ...DEFAULT_BASELINE_HISTORY },
     };
@@ -52,7 +52,6 @@ export function normalizeQuery(query: Alert4MLQuery): Alert4MLQuery {
     hyperParams: query.hyperParams ?? defaults.hyperParams,
     historyTimeRange: query.historyTimeRange ?? defaults.historyTimeRange,
     targets: query.targets ?? [],
-    detectIntervalMs:
-      detectType === Alert4MLDetectType.Kmeans ? query.detectIntervalMs || 60_000 : query.detectIntervalMs,
+    detectIntervalMs: query.detectIntervalMs || 60_000,
   };
 }

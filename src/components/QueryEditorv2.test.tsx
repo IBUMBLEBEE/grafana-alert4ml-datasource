@@ -72,7 +72,7 @@ it('fills missing settings according to the saved detector', () => {
   expect(normalizeQuery({ detectType: 'dynamics' } as Alert4MLQuery)).toMatchObject({
     supportDetect: 'baseline',
     hyperParams: DEFAULT_DYNAMICS_PARAMS,
-    detectIntervalMs: undefined,
+    detectIntervalMs: 60_000,
   });
 });
 
@@ -89,7 +89,7 @@ it('keeps model parameters, custom history and interval through a round trip and
   expect(last()).toMatchObject({
     detectType: 'dynamics',
     hyperParams: DEFAULT_DYNAMICS_PARAMS,
-    detectIntervalMs: undefined,
+    detectIntervalMs: 60_000,
   });
   fireEvent.change(screen.getByLabelText('Support Detect'), { target: { value: 'machine_learning' } });
   expect(last()).toMatchObject({ ...saved, uniqueKeys: { dashboardUid: 'dashboard', seriesRefId: saved.refId } });
