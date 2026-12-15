@@ -99,81 +99,46 @@ fn load_model_from_db(
     PerpetualBooster::from_json(json).classify(ErrorKind::Model, "load forecast model")
 }
 
-/// Extract time features from timestamp
-///
-/// # Arguments
-/// * `timestamp` - Timestamp (seconds or milliseconds, auto-detected)
-///
-/// # Returns
-/// Time feature vector, containing:
-/// - Normalized hour (0-1)
-/// - Normalized weekday (0-1)
-/// - Normalized day of month (0-1)
-/// - Normalized month (0-1)
-/// - Periodic encoding of hour (sin, cos)
-/// - Periodic encoding of weekday (sin, cos)
-fn extract_time_features(timestamp: f64) -> Vec<f64> {
-    // Auto-detect whether timestamp is in seconds or milliseconds
-    let timestamp_millis = if timestamp < 1e12 {
+// The most granular calendar feature is the UTC hour. Keep the original
+// timestamp on each row and reuse only the calendar columns within that hour.
+fn calendar_hour(timestamp: f64) -> i64 {
+    let millis = if timestamp < 1e12 {
         (timestamp * 1000.0) as i64
     } else {
         timestamp as i64
     };
+    millis.div_euclid(3_600_000)
+}
 
-    let mut features = Vec::with_capacity(14);
-
-    if let Some(dt) = DateTime::from_timestamp_millis(timestamp_millis) {
-        let hour = dt.hour() as f64;
-        let day_of_week = dt.weekday().num_days_from_monday() as f64;
-        let day_of_month = dt.day() as f64;
-        let month = dt.month() as f64;
-        // Quarter: 1-4 derived from month
-        let quarter = ((dt.month() - 1) / 3 + 1) as f64;
-        // Weekend indicator: Saturday(5) or Sunday(6) -> 1.0, otherwise 0.0
-        let is_weekend = if dt.weekday().num_days_from_monday() >= 5 {
-            1.0
-        } else {
-            0.0
-        };
-
-        // Linear normalized features [0, 1]
-        let hour_norm = (hour / 23.0).clamp(0.0, 1.0);
-        let day_of_week_norm = (day_of_week / 6.0).clamp(0.0, 1.0);
-        let day_of_month_norm = ((day_of_month - 1.0) / 30.0).clamp(0.0, 1.0);
-        let month_norm = ((month - 1.0) / 11.0).clamp(0.0, 1.0);
-        let quarter_norm = ((quarter - 1.0) / 3.0).clamp(0.0, 1.0);
-
-        features.push(hour_norm);
-        features.push(day_of_week_norm);
-        features.push(day_of_month_norm);
-        features.push(month_norm);
-        features.push(quarter_norm); // Quarter (0-1)
-        features.push(is_weekend); // Weekend indicator (0 or 1)
-
-        // Periodic features (sine/cosine encoding for cyclic calendar variables)
-        let hour_rad = hour * 2.0 * std::f64::consts::PI / 24.0;
-        features.push(hour_rad.sin());
-        features.push(hour_rad.cos());
-
-        let week_rad = day_of_week * 2.0 * std::f64::consts::PI / 7.0;
-        features.push(week_rad.sin());
-        features.push(week_rad.cos());
-
-        // Periodic encoding for month (captures annual seasonality)
-        let month_rad = (month - 1.0) * 2.0 * std::f64::consts::PI / 12.0;
-        features.push(month_rad.sin());
-        features.push(month_rad.cos());
-
-        // Periodic encoding for day-of-month (captures monthly sub-patterns)
-        let dom_rad = (day_of_month - 1.0) * 2.0 * std::f64::consts::PI / 31.0;
-        features.push(dom_rad.sin());
-        features.push(dom_rad.cos());
-    } else {
-        // If timestamp is invalid, fill with zeros
-        features.resize(14, 0.0);
-    }
-
-    features
+fn calendar_features(hour_key: i64) -> [f64; 14] {
+    let Some(dt) = DateTime::from_timestamp(hour_key * 3600, 0) else {
+        return [0.; 14];
+    };
+    let hour = dt.hour() as f64;
+    let weekday = dt.weekday().num_days_from_monday() as f64;
+    let day = dt.day0() as f64;
+    let month = dt.month0() as f64;
+    let angle = |value: f64, period: f64| value * 2.0 * std::f64::consts::PI / period;
+    let h = angle(hour, 24.);
+    let w = angle(weekday, 7.);
+    let m = angle(month, 12.);
+    let d = angle(day, 31.);
+    [
+        hour / 23.,
+        weekday / 6.,
+        day / 30.,
+        month / 11.,
+        (dt.month0() / 3) as f64 / 3.,
+        if weekday >= 5. { 1. } else { 0. },
+        h.sin(),
+        h.cos(),
+        w.sin(),
+        w.cos(),
+        m.sin(),
+        m.cos(),
+        d.sin(),
+        d.cos(),
+    ]
 }
 
 /// Build column-major training and scoring matrices in timestamp order.
@@ -190,6 +155,8 @@ fn extract_features(
     let mut score = vec![f64::NAN; current.len() * width];
     let values = [history.values, current.values].concat();
     let mut ewm = f64::NAN;
+    let mut last_hour = None;
+    let mut calendar = [0.; 14];
     for (i, &time) in history
         .timestamps
         .iter()
@@ -202,7 +169,12 @@ fn extract_features(
             (&mut score, i - history.len(), current.len())
         };
         let mut set = |col: usize, value: f64| matrix[col * rows + row] = value;
-        for (col, feature) in extract_time_features(time).into_iter().enumerate() {
+        let hour = calendar_hour(time);
+        if last_hour != Some(hour) {
+            calendar = calendar_features(hour);
+            last_hour = Some(hour);
+        }
+        for (col, feature) in calendar.into_iter().enumerate() {
             set(col, feature);
         }
         if i == 0 {
@@ -237,18 +209,13 @@ fn calculate_residual_std(targets: &[f64], predictions: &[f64]) -> f64 {
         return 0.0;
     }
 
-    let residuals: Vec<f64> = targets
+    let residuals = targets
         .iter()
-        .zip(predictions.iter())
-        .map(|(y_true, y_pred)| y_true - y_pred)
-        .collect();
-
-    let residual_mean = residuals.iter().sum::<f64>() / residuals.len() as f64;
-    let residual_variance = residuals
-        .iter()
-        .map(|r| (r - residual_mean).powi(2))
-        .sum::<f64>()
-        / (residuals.len() - 1) as f64; // Sample standard deviation
+        .zip(predictions)
+        .map(|(actual, pred)| actual - pred);
+    let residual_mean = residuals.clone().sum::<f64>() / targets.len() as f64;
+    let residual_variance =
+        residuals.map(|r| (r - residual_mean).powi(2)).sum::<f64>() / (targets.len() - 1) as f64;
 
     residual_variance.sqrt().max(0.0)
 }
@@ -388,7 +355,7 @@ pub fn forecast_with_storage(
     Ok(compute_anomaly(
         data.timestamps,
         data.values,
-        &pred,
+        pred,
         residual_std,
         std_dev_multiplier,
         allow_negative_bounds,
@@ -398,7 +365,7 @@ pub fn forecast_with_storage(
 fn compute_anomaly(
     timestamps: &[f64],
     values: &[f64],
-    pred: &[f64],
+    pred: Vec<f64>,
     residual_std: f64,
     std_dev_multiplier: f64,
     allow_negative_bounds: bool,
@@ -407,14 +374,12 @@ fn compute_anomaly(
     let margin = std_dev_multiplier * residual_std;
 
     let mut result_timestamps = Vec::with_capacity(n);
-    let mut result_values = Vec::with_capacity(n);
     let mut anomalies = Vec::with_capacity(n);
     let mut upper = Vec::with_capacity(n);
     let mut lower = Vec::with_capacity(n);
 
     for i in 0..n {
         result_timestamps.push(rsod_core::types::epoch_millis(timestamps[i]));
-        result_values.push(pred[i]);
 
         let ub = pred[i] + margin;
         let lb = if allow_negative_bounds {
@@ -436,7 +401,7 @@ fn compute_anomaly(
 
     DetectionResult {
         timestamps: result_timestamps,
-        values: result_values,
+        values: pred,
         observed_values: values.to_vec(),
         anomalies,
         scores: None,
@@ -459,6 +424,23 @@ mod tests {
 
     const CURRENT_FIXTURE: &str = "realAdExchange/p24h7d_anom_curr_exchange2_cpm.csv";
     const HISTORY_FIXTURE: &str = "realAdExchange/p24h7d_clean_hist_exchange2_cpm.csv";
+
+    #[test]
+    fn calendar_columns_follow_utc_hours_across_the_history_boundary() {
+        const MIDNIGHT: f64 = 1_735_689_600.; // 2025-01-01 UTC
+        let history = TimeSeriesInput::new(&[MIDNIGHT - 60., MIDNIGHT], &[3., 4.]);
+        let current = TimeSeriesInput::new(&[MIDNIGHT + 60., MIDNIGHT + 3600.], &[5., 6.]);
+        let (train, score, _) = extract_features(history, current, &[], 0);
+        assert_eq!(&train[..2], &[1., 0.]);
+        assert_eq!(&train[6..8], &[1., 0.]);
+        assert_eq!(&score[..2], &[0., 1. / 23.]);
+        for col in 0..14 {
+            assert_eq!(train[2 * col + 1], score[2 * col]);
+        }
+        assert_eq!(score[14 * 2], 3.5);
+        assert_eq!(calendar_hour(MIDNIGHT), calendar_hour(MIDNIGHT * 1000.));
+        assert_eq!(calendar_hour(-1.), -1);
+    }
 
     #[test]
     fn current_target_cannot_change_its_own_features() {
