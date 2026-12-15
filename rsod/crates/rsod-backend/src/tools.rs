@@ -114,14 +114,6 @@ pub fn split_frame_by_time(
 /// Grafana's panel `$__interval` scales with the visible time range; when the
 /// query sets [`crate::contract::Alert4MLQueryJson::detect_interval_ms`] `> 0`,
 /// that fixed step wins so ML inputs stay resolution-stable.
-pub fn effective_detect_interval(panel_interval_ms: i64, detect_interval_ms: i64) -> i64 {
-    if detect_interval_ms > 0 {
-        detect_interval_ms
-    } else {
-        panel_interval_ms
-    }
-}
-
 pub fn effective_detect_interval_with_default(
     panel_interval_ms: i64,
     detect_interval_ms: i64,
@@ -435,9 +427,18 @@ mod tests {
 
     #[test]
     fn detect_interval_override_wins_when_set() {
-        assert_eq!(effective_detect_interval(300_000, 0), 300_000);
-        assert_eq!(effective_detect_interval(300_000, 60_000), 60_000);
-        assert_eq!(effective_detect_interval(15_000, -1), 15_000);
+        assert_eq!(
+            effective_detect_interval_with_default(300_000, 0, 0),
+            300_000
+        );
+        assert_eq!(
+            effective_detect_interval_with_default(300_000, 60_000, 0),
+            60_000
+        );
+        assert_eq!(
+            effective_detect_interval_with_default(15_000, -1, 0),
+            15_000
+        );
     }
 
     #[test]

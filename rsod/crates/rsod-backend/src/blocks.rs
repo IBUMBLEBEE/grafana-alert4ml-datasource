@@ -25,7 +25,10 @@ pub fn block_end(
     };
     let free = (MAX_RAW_POINTS_PER_QUERY as usize).saturating_sub(history_points) / columns.max(1);
     // Reserve one additional sample for inclusive upstream endpoints.
-    let steps = (free as i64 - 1).min(MAX_UPSTREAM_POINTS_PER_CHUNK - 1);
+    // A coarse display bucket may span several upstream HTTP chunks.
+    // fetch_uncached still caps each request at 10,000 points.
+    let target = (MAX_UPSTREAM_POINTS_PER_CHUNK - 1).max(grid / step);
+    let steps = (free as i64 - 1).min(target);
     let end = plan.eval_range.to.timestamp_millis();
     let limit = from.saturating_add(step.saturating_mul(steps));
     if limit >= end {
@@ -154,6 +157,19 @@ mod tests {
         assert!(blocks > 1);
         assert_eq!(cursor, end.timestamp_millis());
         assert!(block_end(&plan, from.timestamp_millis(), 100, 999990, false).is_err());
+    }
+
+    #[test]
+    fn coarse_display_buckets_can_span_multiple_upstream_chunks() {
+        let from = chrono::DateTime::UNIX_EPOCH;
+        let end = from + chrono::Duration::days(30);
+        let plan = DetectionQueryPlan::new(from, end, 60000, 60000, 60000, 3600000, 1).unwrap();
+        assert_eq!(
+            block_end(&plan, 0, 1, 60, false).unwrap(),
+            end.timestamp_millis()
+        );
+        assert_eq!(block_end(&plan, 0, 1, 60, true).unwrap(), 9999 * 60000);
+        assert!(block_end(&plan, 0, 100, 6000, false).is_err());
     }
 
     #[test]
