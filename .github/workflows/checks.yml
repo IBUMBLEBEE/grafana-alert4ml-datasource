@@ -50,3 +50,28 @@ jobs:
       - run: cargo check --locked --release -p rsod-backend
       - run: cargo test --locked -p rsod-storage -p rsod-kmeans postgres_ -- --ignored
       - run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Build Linux plugin and database probe
+        run: |
+          cargo build --locked --release -p rsod-backend
+          cargo build --locked -p rsod-storage --example grafana_scopes
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Build frontend and install Chromium
+        working-directory: .
+        run: |
+          npm ci
+          npm run build
+          node_modules/.bin/playwright install --with-deps chromium
+      - name: Grafana end-to-end, isolation and load regression
+        working-directory: .
+        timeout-minutes: 10
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: test
+          PGDATABASE: secondary
+        run: bash scripts/grafana-e2e.sh
