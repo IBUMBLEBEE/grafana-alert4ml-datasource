@@ -1,4 +1,4 @@
-ARG grafana_version=latest
+ARG grafana_version=13.4.0-ubuntu
 ARG grafana_image=grafana-enterprise
 
 FROM grafana/${grafana_image}:${grafana_version}
@@ -35,7 +35,7 @@ RUN if [ "${development}" = "true" ]; then \
     elif grep -i -q ubuntu /etc/issue; then \
     DEBIAN_FRONTEND=noninteractive && \
     apt-get update && \
-    apt-get install -y supervisor inotify-tools git sqlite && \
+    apt-get install -y supervisor inotify-tools git sqlite3 && \
     rm -rf /var/lib/apt/lists/*; \
     else \
     echo 'ERROR: Unsupported base image' && /bin/false; \

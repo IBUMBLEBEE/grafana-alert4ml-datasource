@@ -20,9 +20,9 @@ cleanup() {
 trap cleanup EXIT
 archive=${GRAFANA_ARCHIVE:-"$work/grafana.tar.gz"}
 if [[ -z "${GRAFANA_ARCHIVE:-}" ]]; then
-  curl -fsSL --retry 3 https://dl.grafana.com/oss/release/grafana-11.5.3.linux-amd64.tar.gz -o "$archive"
+  curl -fsSL --retry 3 https://dl.grafana.com/grafana/release/13.4.0/grafana_13.4.0_47910217634_linux_amd64.tar.gz -o "$archive"
 fi
-echo "aea4a275b01461b00ae73d401662747f00ce2f177cd4919f2b498108231b3d52  $archive" | sha256sum -c -
+echo "536489fe267a1679697abd4b389223e0ed3a58a94837590ca4cf422ffe8c8d23  $archive" | sha256sum -c -
 tar -xzf "$archive" -C "$work" --strip-components=1
 plugin="$work/plugins/ibumblebee-alert4ml-datasource"
 mkdir -p "$plugin" "$work/provisioning"
@@ -47,7 +47,8 @@ for _ in {1..90}; do
   sleep 1
 done
 kill -0 "$pid"
-curl -fsS "$GRAFANA_URL/api/health"
+curl -fsS "$GRAFANA_URL/api/health" | tee "$work/health.json"
+node -e 'const {version}=require(process.argv[1]); if(version !== "13.4.0") throw Error("Unexpected Grafana " + version)' "$work/health.json"
 export PLAYWRIGHT_JSON_OUTPUT_FILE="$work/results.json"
 node_modules/.bin/playwright test --reporter=line,json --retries=0
 node -e 'const {stats}=require(process.argv[1]); if(stats.skipped || stats.expected<15) throw Error(JSON.stringify(stats))' "$work/results.json"
