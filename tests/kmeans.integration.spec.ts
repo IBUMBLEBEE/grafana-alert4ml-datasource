@@ -307,11 +307,18 @@ test('auto interval changes with zoom and width while overlapping K-means signal
     });
     const result = (await chart.json()).results.A;
     expect(result.error).toBeUndefined();
-    const [time, , anomalies] = result.frames[0].data.values as number[][];
+    const [time, values, anomalies] = result.frames[0].data.values as [number[], number[], Array<number | null>];
     expect(time.length).toBeLessThanOrEqual(1200);
     expect(time.every((t, i) => i === 0 || t > time[i - 1])).toBeTruthy();
+    const weekStart = end - 7 * 86400000;
+    anomalies.forEach((marker, i) => {
+      if (marker != null) {
+        expect(values[i]).toBe(marker);
+        expect(week.flags[(time[i] - weekStart) / 60000]).toBe(1);
+      }
+    });
     const expected = new Set(
-      week.flags.flatMap((flag, i) => (flag ? [Math.floor((end - 7 * 86400000 + i * 60000) / 600000)] : []))
+      week.flags.flatMap((flag, i) => (flag ? [Math.floor((weekStart + i * 60000) / 600000)] : []))
     );
     expect(new Set(time.flatMap((t, i) => (anomalies[i] != null ? [Math.floor(t / 600000)] : [])))).toEqual(expected);
   } finally {

@@ -94,7 +94,11 @@ pub fn aggregate_detection_for_display(
         } else {
             bucket * display_interval_ms
         });
-        let mean = if value_count > 0 {
+        // The clustering line and its marker share the same observation.
+        // Only buckets without anomalies use the mean.
+        let displayed_observation = if any_anomaly {
+            representative
+        } else if value_count > 0 {
             sum / value_count as f64
         } else {
             f64::NAN
@@ -124,9 +128,9 @@ pub fn aggregate_detection_for_display(
         values.push(if lower.is_some() || upper.is_some() {
             summarize(&input.values)
         } else {
-            mean
+            displayed_observation
         });
-        observed_values.push(if any_anomaly { representative } else { mean });
+        observed_values.push(displayed_observation);
         anomalies.push(if bucket_valid && any_anomaly {
             1.0
         } else {
@@ -169,10 +173,32 @@ mod tests {
         };
         let output = aggregate_detection_for_display(&input, 300_000).unwrap();
         assert_eq!(output.anomalies, vec![1.0]);
+        assert_eq!(output.values, vec![99.0]);
         assert_eq!(output.observed_values, vec![99.0]);
         assert_eq!(output.scores, Some(vec![100.0]));
         assert_eq!(output.validity, Some(vec![true]));
         assert_eq!(output.timestamps, vec![120_000]);
+    }
+
+    #[test]
+    fn clustering_line_follows_highest_scoring_anomaly_and_averages_normal_buckets() {
+        let observations = vec![10., 16., 10., 40., 1., 12.];
+        let input = DetectionResult {
+            timestamps: (0..6).map(|i| i * 60_000).collect(),
+            values: observations.clone(),
+            observed_values: observations,
+            anomalies: vec![0., 0., 0., 1., 1., 0.],
+            scores: Some(vec![2., 5., 2., 91., 98., 3.]),
+            validity: Some(vec![true; 6]),
+            diagnostics: None,
+            lower_bound: None,
+            upper_bound: None,
+        };
+        let output = aggregate_detection_for_display(&input, 180_000).unwrap();
+        assert_eq!(output.timestamps, [0, 240_000]);
+        assert_eq!(output.anomalies, [0., 1.]);
+        assert_eq!(output.values, [12., 1.]);
+        assert_eq!(output.values, output.observed_values);
     }
 
     #[test]
