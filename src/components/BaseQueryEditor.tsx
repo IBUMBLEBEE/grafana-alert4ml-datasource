@@ -53,7 +53,7 @@ export function BaseQueryEditor({
 
       if (!newUid) {
         // Clear the data source
-        onChange({ ...query, baseDsUid: undefined, rawQuery: undefined, targets: [] });
+        onChange({ ...query, scrapeIntervalMs: undefined, baseDsUid: undefined, rawQuery: undefined, targets: [] });
         onRunQuery();
         return;
       }
@@ -61,9 +61,15 @@ export function BaseQueryEditor({
       // Try to restore the target data source's rawQuery from the cache
       const cachedRawQuery = rawQueryCacheRef.current[newUid];
       if (cachedRawQuery) {
-        onChange({ ...query, baseDsUid: newUid, rawQuery: cachedRawQuery, targets: [cachedRawQuery as DataQuery] });
+        onChange({
+          ...query,
+          scrapeIntervalMs: undefined,
+          baseDsUid: newUid,
+          rawQuery: cachedRawQuery,
+          targets: [cachedRawQuery as DataQuery],
+        });
       } else {
-        onChange({ ...query, baseDsUid: newUid, rawQuery: undefined, targets: [] });
+        onChange({ ...query, scrapeIntervalMs: undefined, baseDsUid: newUid, rawQuery: undefined, targets: [] });
       }
       onRunQuery();
     },

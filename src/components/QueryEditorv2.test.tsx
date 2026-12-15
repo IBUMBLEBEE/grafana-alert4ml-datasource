@@ -134,3 +134,15 @@ it('shows the extended lookback without replacing the saved history', () => {
   expect(screen.getByRole('status').textContent).toContain('84 h');
   expect(last().historyTimeRange.durationMs).toBe(60 * 3600_000);
 });
+
+it('keeps scrape overrides independent from the detector step and supports returning to auto', () => {
+  const { last } = mount({
+    ...DEFAULT_ALERT4ML_QUERY,
+    targets: [{ refId: 'A', datasource: { type: 'prometheus', uid: 'prom' } }],
+  });
+  const field = screen.getByLabelText('Scrape interval');
+  fireEvent.change(field, { target: { value: '15000' } });
+  expect(last()).toMatchObject({ scrapeIntervalMs: 15000, detectIntervalMs: 60000 });
+  fireEvent.change(field, { target: { value: '0' } });
+  expect(last().scrapeIntervalMs).toBeUndefined();
+});

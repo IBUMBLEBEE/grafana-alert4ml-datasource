@@ -1,17 +1,6 @@
 import { DataSourceJsonData, SelectableValue } from '@grafana/data';
 
-/**
- * History time range storage model.
- *
- * Only the duration (in milliseconds) is stored because the `to` anchor is always
- * derived at runtime from the current panel's `timeRange.from`. That is:
- *
- *   history.to   = panel.timeRange.from
- *   history.from = panel.timeRange.from - durationMs
- *
- * Storing only `durationMs` guarantees that the history window stays glued to the
- * panel window and makes the backend anchor explicit.
- */
+/** History duration before each epoch-aligned model anchor, in milliseconds. */
 export interface HistoryDuration {
   durationMs: number;
 }
@@ -222,7 +211,7 @@ export const DEFAULT_FORECAST_PARAMS: ForecastParams = {
   logIterations: 0,
 };
 
-// Default history window: 5 minutes before panel.timeRange.from
+// Default history window: 5 minutes before the model anchor
 export const DEFAULT_TIME_RANGE: HistoryDuration = {
   durationMs: 5 * 60 * 1000,
 };
