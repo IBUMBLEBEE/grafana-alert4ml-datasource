@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useRef, useMemo } from 'react';
-import { Alert, Button, InlineField, Stack, Combobox, Collapse, type ComboboxOption } from '@grafana/ui';
+import { Button, InlineField, Stack, Combobox, Collapse, type ComboboxOption } from '@grafana/ui';
+import { QueryNotice } from './QueryNotice';
 import {
   Alert4MLQuery,
   SUPPORT_DETECT_OPTIONS,
@@ -169,7 +170,7 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
   return (
     <>
       {detectType === LEGACY_FUNNEL_DETECT_TYPE && (
-        <Alert title="Funnel has been removed" severity="warning" bottomSpacing={0}>
+        <QueryNotice title="Funnel has been removed" variant="warning">
           <Stack direction="column" gap={1}>
             <span>
               Migrate this saved query to K-means. Its targets, labels, and output settings are retained; obsolete
@@ -183,7 +184,7 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
               Migrate to K-means
             </Button>
           </Stack>
-        </Alert>
+        </QueryNotice>
       )}
       <Stack gap={1} wrap="wrap">
         <InlineField label="Support Detect" labelWidth={16}>

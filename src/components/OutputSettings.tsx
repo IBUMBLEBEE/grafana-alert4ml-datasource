@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
-import { Alert, Stack, Combobox, InlineField, Input, type ComboboxOption } from '@grafana/ui';
+import { Stack, Combobox, InlineField, Input, type ComboboxOption } from '@grafana/ui';
+import { QueryNotice } from './QueryNotice';
 import { CoreApp } from '@grafana/data';
 import { DataQuery } from '@grafana/schema';
 import { Alert4MLOutputMode, OUTPUT_MODE_OPTIONS } from '../types';
@@ -47,7 +48,7 @@ export function OutputSettings({
   return (
     <>
       {isAlerting && (
-        <Alert
+        <QueryNotice
           title={
             diagnosticFeedsExpression
               ? `Visualization query ${query.refId} is connected to an alert expression`
@@ -55,8 +56,7 @@ export function OutputSettings({
               ? `Query ${query.refId} is diagnostic only`
               : `Query ${query.refId} is condition-ready`
           }
-          severity={diagnosticFeedsExpression ? 'error' : isDiagnosticOutput ? 'warning' : 'success'}
-          bottomSpacing={0}
+          variant={diagnosticFeedsExpression ? 'error' : isDiagnosticOutput ? 'warning' : 'success'}
         >
           {diagnosticFeedsExpression ? (
             <>
@@ -74,7 +74,7 @@ export function OutputSettings({
               Invalid points are null.
             </>
           )}
-        </Alert>
+        </QueryNotice>
       )}
       <Stack gap={1} wrap="wrap">
         {' '}
