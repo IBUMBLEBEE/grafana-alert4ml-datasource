@@ -205,3 +205,118 @@ test.describe('K-means end-to-end', () => {
     expect(noDataBody.results.A.frames ?? []).toHaveLength(0);
   });
 });
+
+test('auto interval changes with zoom and width while overlapping K-means signals stay identical', async ({
+  request,
+  createDataSource,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await createAlert4MLDataSource(createDataSource);
+  await createTestDataSource(createDataSource);
+  const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
+  const base = await datasourceByName(request, TESTDATA_DS_NAME);
+  const uid = 'zoom-' + Date.now();
+  // TestData indexes its CSV wave by epoch, so polling a different range
+  // gets the very same observations, even across upstream chunk boundaries.
+  const target = {
+    refId: 'A',
+    datasource: base,
+    scenarioId: 'predictable_csv_wave',
+    csvWave: [
+      {
+        name: 'cpu',
+        timeStep: 60,
+        valuesCSV: Array.from({ length: 239 }, (_, i) => (i < 4 ? 100 : 10 + (i % 13))).join(','),
+      },
+    ],
+  };
+  const model = {
+    refId: 'A',
+    baseDsUid: base.uid,
+    datasource,
+    supportDetect: 'machine_learning',
+    detectType: 'kmeans',
+    hyperParams: {
+      anomalyThreshold: 90,
+      trainWindowSecs: 3600,
+      retrainEverySecs: 10800,
+      maxModels: 2,
+      minModelsForAlert: 2,
+      minTrainVectors: 20,
+      maxIterations: 100,
+      seed: 42,
+      persistModel: false,
+      v2: { profile: 'balanced', noiseFilter: true },
+    },
+    targets: [target],
+    historyTimeRange: { durationMs: 10800000 },
+    detectIntervalMs: 60000,
+    outputMode: 'alert_signal',
+    uniqueKeys: { dashboardUid: uid, panelId: 1, seriesRefId: 'A' },
+  };
+  const panel = {
+    id: 1,
+    title: 'Zoom',
+    type: 'timeseries',
+    datasource,
+    targets: [model],
+    gridPos: { x: 0, y: 0, w: 24, h: 14 },
+  };
+  const created = await request.post('/api/dashboards/db', {
+    data: { dashboard: { uid, title: uid, schemaVersion: 40, panels: [panel] } },
+  });
+  expect(created.ok()).toBeTruthy();
+  const { url } = await created.json();
+  const end = Date.UTC(2025, 0, 10, 0, 37);
+  async function read(width: number, hours: number) {
+    const start = end - hours * 3600000;
+    await page.setViewportSize({ width, height: 850 });
+    const response = page.waitForResponse(
+      (r) => r.url().includes('/api/ds/query') && Boolean(r.request().postData()?.includes(uid))
+    );
+    await page.goto(url + '?from=' + start + '&to=' + end);
+    const res = await response;
+    const sent = res.request().postDataJSON().queries[0];
+    expect(sent.detectIntervalMs).toBe(60000);
+    const result = (await res.json()).results.A;
+    expect(result.error).toBeUndefined();
+    const [times, flags] = result.frames[0].data.values as [number[], number[]];
+    expect(times).toEqual(Array.from({ length: hours * 60 }, (_, i) => start + i * 60000));
+    expect(flags).toHaveLength(times.length);
+    expect(flags.every((v) => v === 0 || v === 1)).toBeTruthy();
+    return { flags, interval: sent.intervalMs, max: sent.maxDataPoints };
+  }
+  try {
+    const week = await read(1200, 168);
+    const narrow = await read(650, 24);
+    const wide = await read(1800, 24);
+    const hour = await read(1200, 1);
+    expect(week.interval).toBeGreaterThan(hour.interval);
+    expect(narrow.max).toBeLessThan(wide.max);
+    expect(narrow.interval).toBeGreaterThan(wide.interval);
+    expect(narrow.flags).toContain(1);
+    expect(narrow.flags).toEqual(wide.flags);
+    expect(narrow.flags).toEqual(week.flags.slice(-1440));
+    expect(hour.flags).toEqual(week.flags.slice(-60));
+    // Display aggregation is separate from the grid used by alert rules.
+    const chart = await request.post('/api/ds/query', {
+      data: {
+        from: String(end - 7 * 86400000),
+        to: String(end),
+        queries: [{ ...model, intervalMs: 600000, maxDataPoints: 1200, outputMode: 'visualization' }],
+      },
+    });
+    const result = (await chart.json()).results.A;
+    expect(result.error).toBeUndefined();
+    const [time, , anomalies] = result.frames[0].data.values as number[][];
+    expect(time.length).toBeLessThanOrEqual(1200);
+    expect(time.every((t, i) => i === 0 || t > time[i - 1])).toBeTruthy();
+    const expected = new Set(
+      week.flags.flatMap((flag, i) => (flag ? [Math.floor((end - 7 * 86400000 + i * 60000) / 600000)] : []))
+    );
+    expect(new Set(time.flatMap((t, i) => (anomalies[i] != null ? [Math.floor(t / 600000)] : [])))).toEqual(expected);
+  } finally {
+    await request.delete('/api/dashboards/uid/' + uid);
+  }
+});
