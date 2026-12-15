@@ -55,6 +55,10 @@ K-means rollout guidance: [migration and rollback](docs/kmeans-migration-guide.m
 
 ### Development building and running
 
+The default Compose image is `grafana/grafana-enterprise:13.4.0-ubuntu`. CI runs the browser suite against Grafana OSS 13.4.0. The plugin uses Grafana's shared React runtime. Its frontend dependencies target [Grafana 13 and React 19](https://grafana.com/developers/plugin-tools/migration-guides/update-from-grafana-versions/migrate-12_x-to-13_x).
+
+Before starting a newer Grafana with existing local data, stop the stack and back up `.config/data/grafana`. Startup can migrate the database. Restore the backup before rolling back the image. Use `GRAFANA_VERSION` to override the Compose tag.
+
 ```shell
 git clone https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource.git
 cd grafana-alert4ml-datasource

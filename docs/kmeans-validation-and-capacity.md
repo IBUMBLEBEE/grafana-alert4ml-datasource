@@ -84,9 +84,13 @@ node_modules/.bin/playwright install --with-deps chromium
 bash scripts/grafana-e2e.sh
 ```
 
-脚本校验 Grafana 11.5.3 压缩包的 SHA-256，在本机回环地址启动临时实例，结束时关闭实例并清理临时目录。可指定 `GRAFANA_ARCHIVE` 复用同版本压缩包。脚本禁止跳过用例。单独运行 Playwright 时，缺少数据库探针会使用试用模式，缺少本机 Grafana PID 会跳过 RSS 测试。
+脚本校验 [Grafana OSS 13.4.0](https://grafana.com/grafana/download/13.4.0?edition=oss) Linux amd64 压缩包的 SHA-256，在本机回环地址启动临时实例，通过健康接口确认版本，结束时关闭实例并清理临时目录。可指定 `GRAFANA_ARCHIVE` 复用同版本压缩包。脚本禁止跳过用例。单独运行 Playwright 时，缺少数据库探针会使用试用模式，缺少本机 Grafana PID 会跳过 RSS 测试。
 
 #### 本地结果
+
+2026-12-15，提交 `953476a` 使用 Grafana SDK 13.4.0、React 19 和 `@grafana/plugin-e2e` 4.2.0。Grafana OSS 13.4.0 与 Chromium 共 15 项通过，含侧栏创建面板、内嵌 TestData 编辑器、告警状态恢复和缩放一致性。本次热缓存负载测试为 137.4 请求/秒，P95 为 240.3 ms，P99 为 253.3 ms，插件峰值 RSS 为 100,000 KiB。仅供本地回归参考。
+
+#### Grafana 11.5.3 上的分段检测结果
 
 2026-12-15，提交 `441306e` 对应的构建通过 Rust 工作区 245 项（含 4 项 PostgreSQL 测试）、前端 Jest 12 项和本机 Grafana 11.5.3 与 Chromium 15 项测试。K-means 在真实面板上改变宽度和时间范围，7 天返回 10,080 个一分钟信号，24 小时与 1 小时的重叠信号逐点一致。Baseline 和 Forecast 通过 Grafana 查询接口验证 5 分钟检测步长下的跨日缩放和显示上下界。
 

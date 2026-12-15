@@ -10,8 +10,8 @@
 - [新增自动回归检查](kmeans-validation-and-capacity.md#自动回归检查)覆盖逐事件首报延迟、召回率、真实存储隔离、数据库断连、滑窗内存和并发性能。Grafana E2E 已纳入 PR 与发布工作流。
 - [K-means V2 误报过滤](kmeans-v2.md#误报过滤)在 7 条真实序列回放中降低了误报率，代价是异常点召回下降且部分事件晚报。已有查询保持原判定。
 - 旧版 Baseline 日、周精度均已通过原断言，见[基线复测](#基线复测)。下文的早期批次计数和旧精度值只作历史对照。
-- 前端类型、lint、12 项 Jest 和生产构建通过。Rust 格式与 Release 编译检查通过，Clippy 有警告。工作流通过 actionlint，尚无 GitHub 托管运行结果。
-- Grafana OSS 11.5.3 加载本地发布构建，Chromium 下 Playwright 15/15 通过（含登录和初始化）。覆盖编辑器、K-means 面板、固定步长、TestData 告警 Normal → NoData → Error → Normal。合成跨季节回放通过。生产容量和独立业务样本尚未验收。
+- 前端使用 Grafana SDK 13.4.0 和 React 19。Node 22、npm 10.9.2 下通过干净安装、类型检查、lint、15 项 Jest 和生产构建。Rust 格式与 Release 编译检查通过，Clippy 有警告。工作流通过 actionlint，尚无 GitHub 托管运行结果。
+- Grafana OSS 13.4.0 和 11.5.3 加载同一构建，Chromium 下各 15/15 通过（含登录和初始化）。CI 使用 13.4.0。Enterprise 13.4.0 的本地容器已验证断网启动和 Alert4ML、Infinity 3.6.0 注册。覆盖编辑器、K-means 面板、固定步长、TestData 告警 Normal → NoData → Error → Normal。合成跨季节回放通过。生产容量和独立业务样本尚未验收。
 
 ## 统一错误处理
 

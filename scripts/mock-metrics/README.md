@@ -119,8 +119,7 @@ make -f Makefile.cross.local mock-up  # only rebuild/start mock-metrics
 
 Compose files: `docker-compose.yaml` + `docker-compose.mock-infinity.yaml`.
 
-**Infinity version:** pin **3.6.0** (works with this stack’s Grafana **11.5.3**).  
-Infinity **4.x** needs Grafana ≥11.6.11 and shows **`Type: undefined`** on 11.5.3.
+The overlay pins **Infinity 3.6.0**. Grafana Enterprise **13.4.0** loads the local ZIP at startup with `GF_INSTALL_PLUGINS_FORCE=true`. The offline installer is enabled only in the mock overlay.
 
 Plugin zip is vendored at  
 `scripts/mock-metrics/vendor/yesoreyeram-infinity-datasource-3.6.0.zip`  
