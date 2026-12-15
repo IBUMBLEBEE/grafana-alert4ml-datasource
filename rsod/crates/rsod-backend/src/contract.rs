@@ -113,7 +113,10 @@ impl<'de> Deserialize<'de> for Alert4MLQueryJson {
                     "K-means detectIntervalMs must be a positive integer",
                 ));
             }
-            ("dynamics" | "forecast", None | Some(0)) => DEFAULT_DETECT_INTERVAL_MS,
+            (
+                constant::BASELINE_DETECT_TYPE_DYNAMICS | constant::DETECT_TYPE_FORECAST,
+                None | Some(0),
+            ) => DEFAULT_DETECT_INTERVAL_MS,
             (_, Some(value)) if value < 0 => {
                 return Err(D::Error::custom("negative detectIntervalMs"))
             }

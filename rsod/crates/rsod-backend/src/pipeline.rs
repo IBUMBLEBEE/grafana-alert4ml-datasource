@@ -40,10 +40,10 @@ use rsod_core::{
 };
 
 // Forecast and baseline can also train models and access synchronous storage.
-static REGULAR_WORKERS: Semaphore = Semaphore::const_new(2);
-const DETECTOR_BLOCKING_WORKERS: usize = 2;
-static DETECTOR_WORKER_LIMIT: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(DETECTOR_BLOCKING_WORKERS)));
+static REGULAR_WORKERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+const KMEANS_BLOCKING_WORKERS: usize = 2;
+static KMEANS_WORKER_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(KMEANS_BLOCKING_WORKERS)));
 
 struct CancellationGuard {
     flag: Arc<AtomicBool>,
@@ -492,7 +492,12 @@ async fn process_history_current_dual_query(
             let hyper_params = query_json.hyper_params.clone();
             let interval_ms = current_body.interval_ms;
             let wait = crate::metrics::WORKER_WAIT.start_timer();
-            let permit = DETECTOR_WORKER_LIMIT
+            let workers = if query_json.detect_type == "kmeans" {
+                &*KMEANS_WORKER_LIMIT
+            } else {
+                &*REGULAR_WORKERS
+            };
+            let permit = workers
                 .clone()
                 .acquire_owned()
                 .await
@@ -571,7 +576,7 @@ async fn process_history_current_dual_query(
 ///
 /// ```text
 /// current: [panelFrom, panelTo]              @ detectIntervalMs
-/// history: [panelFrom - duration, panelFrom) @ detectIntervalMs
+/// history: [firstAnchor - lookback, panelFrom) @ detectIntervalMs
 /// ```
 fn build_history_current_dual_query_bodies(
     query: &backend::DataQuery<Value>,

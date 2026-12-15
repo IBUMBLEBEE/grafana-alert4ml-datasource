@@ -182,6 +182,8 @@ pub fn evaluate(
         let begin = times[..index].partition_point(|&t| ms(t) < anchor);
         let lo = times[..begin].partition_point(|&t| ms(t) < anchor.saturating_sub(plan.history));
         work = work.saturating_add(end - lo);
+        // Bound repeated reads of overlapping training history for extremely
+        // short custom retraining periods within a single block.
         if work > 64_000_000 {
             return Err(RsodError::BudgetExceeded(
                 "too many overlapping training windows".into(),

@@ -31,7 +31,7 @@ pub fn block_end(
     if limit >= end {
         return Ok(end);
     }
-    let cut = limit - limit.rem_euclid(grid);
+    let cut = limit.saturating_sub(limit.rem_euclid(grid));
     if cut <= from {
         return Err(RsodError::BudgetExceeded(
             "history plus one display bucket exceeds block budget".into(),
@@ -75,7 +75,11 @@ impl Parts {
         self.rows = self
             .rows
             .saturating_add(crate::frame_ops::frame_row_count(&frame));
-        crate::pipeline::ensure_raw_point_budget(self.rows)?;
+        if self.rows > MAX_RAW_POINTS_PER_QUERY as usize {
+            return Err(RsodError::BudgetExceeded(
+                "more than one million result rows; reduce display density or time range".into(),
+            ));
+        }
         self.frames
             .entry(identity)
             .or_insert_with(Vec::new)

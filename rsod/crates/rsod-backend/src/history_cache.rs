@@ -40,7 +40,7 @@ const PERSIST_VERSION: u32 = 1;
 /// Process-wide bound for datasource proxy calls. Chunking bounds the size of
 /// each request; this gate separately prevents concurrent panels and alert
 /// evaluations from multiplying upstream load without limit.
-static UPSTREAM_REQUEST_LIMIT: LazyLock<Arc<Semaphore>> =
+pub(crate) static UPSTREAM_REQUEST_LIMIT: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_REQUESTS)));
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;

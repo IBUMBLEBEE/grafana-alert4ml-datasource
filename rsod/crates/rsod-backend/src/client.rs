@@ -183,6 +183,10 @@ impl GrafanaClient {
     }
 
     pub async fn scrape_interval(&self, uid: &str) -> rsod_core::Result<Option<String>> {
+        let _permit = crate::history_cache::UPSTREAM_REQUEST_LIMIT
+            .acquire()
+            .await
+            .classify(ErrorKind::Internal, "acquire settings request permit")?;
         let mut url = self.url("api/datasources/uid")?;
         url.path_segments_mut()
             .map_err(|_| RsodError::Validation("invalid Grafana base URL"))?

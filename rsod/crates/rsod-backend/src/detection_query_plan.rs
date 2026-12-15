@@ -75,8 +75,9 @@ impl DetectionQueryPlan {
         };
         let range_per_point = ceil_div(range_ms, budget);
         let requested = requested_display_interval_ms.max(detect_interval_ms);
-        let display_interval_ms =
-            ceil_div(requested.max(range_per_point), detect_interval_ms) * detect_interval_ms;
+        let display_interval_ms = ceil_div(requested.max(range_per_point), detect_interval_ms)
+            .checked_mul(detect_interval_ms)
+            .ok_or(RsodError::Validation("display interval overflow"))?;
         let expected_history_points = ceil_div(history_duration_ms, detect_interval_ms);
         let expected_eval_points = ceil_div(range_ms, detect_interval_ms);
         let expected_raw_points = expected_history_points
