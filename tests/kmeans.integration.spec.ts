@@ -7,9 +7,8 @@ import {
   expandHyperparameterSettings,
   expectQueryBodyHealthy,
   KMEANS_DETECT_LABEL,
-  reopenNewPanelEditor,
+  openAlert4MLPanel,
   selectComboboxByLabel,
-  setPanelDataSource,
   skipWithoutApiToken,
   TESTDATA_DS_NAME,
   waitForDataSourceByName,
@@ -44,7 +43,7 @@ test.describe('K-means end-to-end', () => {
   });
 
   test('K-means query with TestData base returns without plugin errors', async ({
-    panelEditPage,
+    dashboardPage,
     createDataSource,
     page,
     request,
@@ -55,8 +54,7 @@ test.describe('K-means end-to-end', () => {
     await createTestDataSource(createDataSource);
     await waitForDataSourceByName(request, 'testdata-e2e');
 
-    await reopenNewPanelEditor(page);
-    await setPanelDataSource(page, 'alert4ml-e2e');
+    const panelEditPage = await openAlert4MLPanel(page, dashboardPage);
     await panelEditPage.timeRange.set({ from: 'now-3h', to: 'now' });
 
     await selectComboboxByLabel(page, 'Base DataSource', `${TESTDATA_DS_NAME} (grafana-testdata-datasource)`);

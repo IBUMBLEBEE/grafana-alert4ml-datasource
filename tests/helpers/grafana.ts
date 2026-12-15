@@ -1,3 +1,4 @@
+import type { DashboardPage } from '@grafana/plugin-e2e';
 import { expect, Page, APIRequestContext } from '@playwright/test';
 import fs from 'fs';
 import path from 'path';
@@ -50,44 +51,14 @@ export async function createTestDataSource(createDataSource: CreateDataSourceFn)
   });
 }
 
-/** Reload Grafana's data source registry, then recreate the unsaved panel editor. */
-export async function reopenNewPanelEditor(page: Page) {
+/** Reload the registry after createDataSource replaces a UID, then use the
+ * version-aware panel flow (including the Grafana 13 dashboard sidebar). */
+export async function openAlert4MLPanel(page: Page, dashboard: DashboardPage) {
   await page.reload();
-  const dataSourcePicker = page.getByRole('textbox', { name: 'Select a data source' });
-  if (!(await dataSourcePicker.isVisible())) {
-    await page.getByRole('button', { name: 'Add visualization' }).click();
-  }
-  await expect(dataSourcePicker).toBeVisible({ timeout: 15_000 });
-}
-
-/** Select panel-level datasource (Grafana 11 picker). */
-export async function setPanelDataSource(page: Page, dsName: string) {
-  const input = page.getByRole('textbox', { name: 'Select a data source' });
-  const picker = page.getByRole('dialog', { name: /(?:Opened data source picker|Select data source)/i });
-  for (let attempt = 0; attempt < 5; attempt++) {
-    try {
-      if (!(await picker.isVisible())) {
-        await input.click();
-      }
-      await picker.waitFor({ state: 'visible', timeout: 5000 });
-      const filterInput = picker.locator('input').first();
-      if (await filterInput.isVisible()) {
-        await filterInput.fill(dsName);
-      }
-      await picker.getByRole('button', { name: new RegExp(dsName, 'i') }).click();
-    } catch {
-      await input.fill(dsName);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Enter');
-    }
-    try {
-      await expect(page.getByText('Data Source Query')).toBeVisible({ timeout: 5000 });
-      return;
-    } catch {
-      await page.keyboard.press('Escape');
-    }
-  }
-  throw new Error(`Could not select panel datasource: ${dsName}`);
+  const panel = await dashboard.addPanel();
+  await panel.datasource.set(ALERT4ML_DS_NAME);
+  await expect(page.getByText('Data Source Query')).toBeVisible();
+  return panel;
 }
 
 export async function waitForDataSourceByName(request: APIRequestContext, name: string) {

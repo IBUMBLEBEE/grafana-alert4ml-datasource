@@ -3,17 +3,13 @@ import {
   createAlert4MLDataSource,
   expandHyperparameterSettings,
   KMEANS_DETECT_LABEL,
-  reopenNewPanelEditor,
+  openAlert4MLPanel,
   selectComboboxByLabel,
-  setPanelDataSource,
 } from './helpers/grafana';
 
-test('smoke: query editor renders Alert4ML sections', async ({ panelEditPage, createDataSource, page }) => {
+test('smoke: query editor renders Alert4ML sections', async ({ dashboardPage, createDataSource, page }) => {
   await createAlert4MLDataSource(createDataSource);
-  // createDataSource replaces an existing data source with the same name. Reload
-  // so Grafana's browser-side data source cache cannot retain the deleted UID.
-  await reopenNewPanelEditor(page);
-  await setPanelDataSource(page, 'alert4ml-e2e');
+  const panelEditPage = await openAlert4MLPanel(page, dashboardPage);
 
   const row = panelEditPage.getQueryEditorRow('A');
   await expect(row.getByText('Data Source Query')).toBeVisible();
@@ -27,10 +23,9 @@ test('smoke: query editor renders Alert4ML sections', async ({ panelEditPage, cr
   await expect(outputField.getByRole('combobox')).toHaveValue('Visualization');
 });
 
-test('smoke: K-means hyperparameters are visible', async ({ panelEditPage, createDataSource, page }) => {
+test('smoke: K-means hyperparameters are visible', async ({ dashboardPage, createDataSource, page }) => {
   await createAlert4MLDataSource(createDataSource);
-  await reopenNewPanelEditor(page);
-  await setPanelDataSource(page, 'alert4ml-e2e');
+  const panelEditPage = await openAlert4MLPanel(page, dashboardPage);
 
   await selectComboboxByLabel(page, 'Detect Types', KMEANS_DETECT_LABEL);
   await expandHyperparameterSettings(page);
