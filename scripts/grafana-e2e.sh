@@ -50,4 +50,4 @@ kill -0 "$pid"
 curl -fsS "$GRAFANA_URL/api/health"
 export PLAYWRIGHT_JSON_OUTPUT_FILE="$work/results.json"
 node_modules/.bin/playwright test --reporter=line,json --retries=0
-node -e 'const {stats}=require(process.argv[1]); if(stats.skipped || stats.expected<12) throw Error(JSON.stringify(stats))' "$work/results.json"
+node -e 'const {stats}=require(process.argv[1]); if(stats.skipped || stats.expected<15) throw Error(JSON.stringify(stats))' "$work/results.json"

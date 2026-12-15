@@ -320,3 +320,65 @@ test('auto interval changes with zoom and width while overlapping K-means signal
     await request.delete('/api/dashboards/uid/' + uid);
   }
 });
+
+for (const detectType of ['dynamics', 'forecast']) {
+  test(
+    detectType + ' preserves a fixed grid and aligned display bounds across midnight',
+    async ({ request, createDataSource }) => {
+      test.setTimeout(90000);
+      await createAlert4MLDataSource(createDataSource);
+      await createTestDataSource(createDataSource);
+      const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
+      const base = await datasourceByName(request, TESTDATA_DS_NAME);
+      const end = Date.UTC(2025, 0, 10, 0, 30);
+      const target = {
+        refId: 'A',
+        datasource: base,
+        scenarioId: 'predictable_csv_wave',
+        csvWave: [
+          {
+            name: 'cpu',
+            timeStep: 300,
+            valuesCSV: Array.from({ length: 97 }, (_, i) => (i < 3 ? 200 : 10 + (i % 13))).join(','),
+          },
+        ],
+      };
+      async function read(hours: number, intervalMs: number, outputMode = 'alert_signal') {
+        const q = {
+          refId: 'A',
+          baseDsUid: base.uid,
+          datasource,
+          supportDetect: detectType === 'dynamics' ? 'baseline' : 'machine_learning',
+          detectType,
+          hyperParams:
+            detectType === 'dynamics'
+              ? { trend: 'daily' }
+              : { periods: '1h', numThreads: 1, iterationLimit: 5, seed: 42 },
+          targets: [target],
+          historyTimeRange: { durationMs: 3 * 86400000 },
+          detectIntervalMs: 300000,
+          outputMode,
+          intervalMs,
+          maxDataPoints: 500,
+          uniqueKeys: { dashboardUid: 'zoom-' + detectType, panelId: 1, seriesRefId: 'A' },
+        };
+        const res = await request.post('/api/ds/query', {
+          data: { from: String(end - hours * 3600000), to: String(end), queries: [q] },
+        });
+        const result = (await res.json()).results.A;
+        expect(result.error).toBeUndefined();
+        return result.frames.map((f: { data: { values: number[][] } }) => f.data.values) as number[][][];
+      }
+      const [day] = await read(24, 1800000);
+      const [hour] = await read(1, 1000);
+      expect(day[0]).toHaveLength(288);
+      expect(day[1]).toContain(1);
+      expect(hour).toEqual(day.map((column) => column.slice(-12)));
+      const [observed, fit] = await read(24, 1800000, 'visualization');
+      expect(fit).toHaveLength(5);
+      expect(observed[0]).toEqual(fit[0]);
+      expect(fit[0]).toHaveLength(48);
+      expect(fit[2].every((v, i) => Number.isFinite(v) && Number.isFinite(fit[3][i]) && v <= fit[3][i])).toBeTruthy();
+    }
+  );
+}
