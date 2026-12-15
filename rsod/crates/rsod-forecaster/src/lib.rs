@@ -7,6 +7,11 @@ use rsod_core::ModelStorage;
 use rsod_core::{DetectionResult, ErrorKind, ExternalResultExt, RsodError, TimeSeriesInput};
 use serde::{Deserialize, Serialize};
 
+// Perpetual takes decimal GB per fit. Its default sizes histograms from host
+// memory, even when the backend runs two fits concurrently. This is a booster
+// budget, separate from the feature matrices and the process RSS limit.
+const BOOSTER_MEMORY_GB: f32 = 0.128;
+
 // Re-export shared column constants from rsod-core
 pub use engine::{
     force_link, parse_forecast_hyper_params, ForecastEngine, ForecastHyperParams,
@@ -334,6 +339,8 @@ pub fn forecast_with_storage(
     // One replaceable slot per model. Backfills and different anchors must
     // invalidate the booster even when all query options are unchanged.
     let mut hash = blake3::Hasher::new();
+    // Node capacity can affect training. Invalidate older boosters in place.
+    hash.update(&BOOSTER_MEMORY_GB.to_le_bytes());
     hash.update(bytemuck::cast_slice(history_data.timestamps));
     hash.update(bytemuck::cast_slice(history_data.values));
     let fingerprint = hash.finalize();
@@ -346,6 +353,7 @@ pub fn forecast_with_storage(
         let budget = options.budget.unwrap_or(1.0);
         let mut model = PerpetualBooster::default()
             .set_objective(Objective::SquaredLoss)
+            .set_memory_limit(Some(BOOSTER_MEMORY_GB))
             .set_num_threads(options.num_threads)
             .set_budget(budget)
             .set_max_bin(options.max_bin.unwrap_or(255))

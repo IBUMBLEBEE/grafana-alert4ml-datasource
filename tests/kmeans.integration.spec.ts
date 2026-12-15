@@ -207,9 +207,7 @@ test.describe('K-means end-to-end', () => {
 // TestData repeats this wave from the Unix epoch, independent of the query range.
 const minuteWave = Array.from({ length: 239 }, (_, i) => (i < 4 ? 100 : 10 + (i % 13)));
 
-// One day covers six cycles of the synthetic wave for the hourly forecast.
-// Bound training memory in this display test, which shares the load test's plugin process.
-const panelHistoryMs = { kmeans: 3 * 3600000, dynamics: 7 * 86400000, forecast: 86400000 };
+const panelHistoryMs = { kmeans: 3 * 3600000, dynamics: 7 * 86400000, forecast: 7 * 86400000 };
 
 const detectorOptions = {
   kmeans: {
