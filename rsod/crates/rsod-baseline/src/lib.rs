@@ -140,7 +140,8 @@ fn input_to_dataframe(input: &TimeSeriesInput<'_>) -> DataFrame {
     let timestamps: Vec<i64> = input
         .timestamps
         .iter()
-        .map(|&t| (t * 1000.0) as i64)
+        .copied()
+        .map(rsod_core::types::epoch_millis)
         .collect();
     let values: Vec<f64> = input.values.to_vec();
     DataFrame::new(vec![

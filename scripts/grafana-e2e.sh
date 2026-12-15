@@ -51,4 +51,4 @@ curl -fsS "$GRAFANA_URL/api/health" | tee "$work/health.json"
 node -e 'const {version}=require(process.argv[1]); if(version !== "13.4.0") throw Error("Unexpected Grafana " + version)' "$work/health.json"
 export PLAYWRIGHT_JSON_OUTPUT_FILE="$work/results.json"
 node_modules/.bin/playwright test --reporter=line,json --retries=0
-node -e 'const {stats}=require(process.argv[1]); if(stats.skipped || stats.expected<16) throw Error(JSON.stringify(stats))' "$work/results.json"
+node -e 'const {stats}=require(process.argv[1]); if(stats.skipped || stats.expected<20) throw Error(JSON.stringify(stats))' "$work/results.json"

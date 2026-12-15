@@ -2,6 +2,7 @@
 //! A zoom into a window replays its prefix before discarding hidden rows.
 use crate::detection_query_plan::{DetectionQueryPlan, MAX_RAW_POINTS_PER_QUERY};
 use hashlink::LinkedHashMap;
+use rsod_core::types::epoch_millis as ms;
 use rsod_core::{
     DetectOutput, DetectRequest, DetectionResult, Detector, Result, RsodError, TimeSeriesInput,
 };
@@ -122,10 +123,6 @@ fn empty_like(source: &DetectOutput) -> DetectOutput {
             lower_bound: r.lower_bound.as_ref().map(|_| vec![]),
         },
     }
-}
-
-fn ms(t: f64) -> i64 {
-    (t * 1000.).round() as i64
 }
 
 pub fn evaluate(

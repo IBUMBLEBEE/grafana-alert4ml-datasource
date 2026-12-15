@@ -320,7 +320,11 @@ pub fn dynamics_detect(
     let cur_ts: Vec<f64> = current.timestamps.to_vec();
     let cur_vals: Vec<f64> = current.values.to_vec();
     let cur_keys = compute_season_keys(current.timestamps, config.trend);
-    let cur_ts_ms: Vec<i64> = cur_ts.iter().map(|&t| (t * 1000.0) as i64).collect();
+    let cur_ts_ms: Vec<i64> = cur_ts
+        .iter()
+        .copied()
+        .map(rsod_core::types::epoch_millis)
+        .collect();
 
     let current_df = DataFrame::new(vec![
         Column::new("ts_ms".into(), &cur_ts_ms),

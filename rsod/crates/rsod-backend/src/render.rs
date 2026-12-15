@@ -32,13 +32,16 @@ fn color_config(fixed: &str) -> ColorConfig {
     color
 }
 
+fn time_field(det: &DetectionResult) -> Field {
+    det.timestamps
+        .iter()
+        .map(|&ms| DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .into_field(constant::GF_FRAME_RESULT_NAME_TIME)
+}
+
 /// The observation and its fitted bounds share the same display timestamp.
 pub fn observed_frame(source: &Frame, det: &DetectionResult) -> Frame {
-    let times: Vec<_> = det
-        .timestamps
-        .iter()
-        .map(|t| DateTime::<Utc>::from_timestamp_millis(*t).unwrap_or_default())
-        .collect();
     let name = crate::frame_ops::value_field_name(source).unwrap_or("Value");
     let mut field = det.observed_values.clone().into_field(name);
     if let Some(original) = source.fields().iter().find(|f| f.name == name) {
@@ -46,22 +49,17 @@ pub fn observed_frame(source: &Frame, det: &DetectionResult) -> Frame {
         field.config = original.config.clone();
     }
     let mut frame = Frame::new(source.name.clone())
-        .with_field(times.into_field("Time"))
+        .with_field(time_field(det))
         .with_field(field);
     frame.meta = Some(timeseries_wide_meta());
     frame
 }
 
 /// Build a wide frame from a `DetectionResult`, with columns in the Go FFI
-/// output order: time (ms → seconds-truncated DateTime), value column,
+/// output order: time (epoch milliseconds), value column,
 /// lower_bound, upper_bound, anomaly.
 pub fn detection_frame(det: &DetectionResult, value_col: &str) -> Frame {
     let n = det.timestamps.len();
-    let times: Vec<DateTime<Utc>> = det
-        .timestamps
-        .iter()
-        .map(|ms| DateTime::from_timestamp(ms / 1000, 0).unwrap_or_default())
-        .collect();
     let lower: Vec<Option<f64>> = det
         .lower_bound
         .as_ref()
@@ -88,7 +86,7 @@ pub fn detection_frame(det: &DetectionResult, value_col: &str) -> Frame {
         .collect();
 
     Frame::new("")
-        .with_field(times.into_field(constant::GF_FRAME_RESULT_NAME_TIME))
+        .with_field(time_field(det))
         .with_field(det.values.clone().into_field(value_col))
         .with_field(lower.into_opt_field(constant::GF_FRAME_RESULT_NAME_LOWER_BOUND))
         .with_field(upper.into_opt_field(constant::GF_FRAME_RESULT_NAME_UPPER_BOUND))
@@ -407,11 +405,6 @@ pub fn render_alert_signal(
         ));
     }
 
-    let times: Vec<DateTime<Utc>> = det
-        .timestamps
-        .iter()
-        .map(|ms| DateTime::from_timestamp_millis(*ms).unwrap_or_default())
-        .collect();
     let flags: Vec<Option<f64>> = det
         .anomalies
         .iter()
@@ -449,7 +442,7 @@ pub fn render_alert_signal(
     signal_field.config = Some(config);
 
     let mut frame = Frame::new(series_name)
-        .with_field(times.into_field(constant::GF_FRAME_RESULT_NAME_TIME))
+        .with_field(time_field(det))
         .with_field(signal_field);
     frame.meta = Some(timeseries_wide_meta());
     Ok(frame)
@@ -473,11 +466,6 @@ fn render_clustering(
             "clustering result vectors are not aligned".into(),
         ));
     }
-    let times: Vec<DateTime<Utc>> = det
-        .timestamps
-        .iter()
-        .map(|ms| DateTime::from_timestamp_millis(*ms).unwrap_or_default())
-        .collect();
     let valid = |index: usize| det.validity.as_ref().map(|v| v[index]).unwrap_or(true);
     let points: Vec<Option<f64>> = (0..n)
         .map(|index| {
@@ -488,8 +476,7 @@ fn render_clustering(
         .collect();
     let has_anomaly_point = points.iter().any(Option::is_some);
 
-    let mut frame =
-        Frame::new(series_name).with_field(times.into_field(constant::GF_FRAME_RESULT_NAME_TIME));
+    let mut frame = Frame::new(series_name).with_field(time_field(det));
     if !points_only {
         let display_values: Vec<Option<f64>> = (0..n)
             .map(|index| det.values[index].is_finite().then_some(det.values[index]))
@@ -578,6 +565,26 @@ mod tests {
             diagnostics: None,
             upper_bound: Some(vec![12.5, 13.5, 12.5, 14.5]),
             lower_bound: Some(vec![8.5, 9.5, 8.5, 10.5]),
+        }
+    }
+
+    #[test]
+    fn fitted_frames_preserve_observation_milliseconds() {
+        let source = Frame::new("cpu");
+        let mut det = sample_forecast_result();
+        det.timestamps[1] += 500;
+        det.timestamps[2] += 999;
+        let observed = serde_json::to_value(observed_frame(&source, &det)).unwrap();
+        assert_eq!(observed["data"]["values"][0], json!(det.timestamps));
+        for method in [DetectionMethod::Baseline, DetectionMethod::Forecast] {
+            for mode in [RenderMode::Visualization, RenderMode::AnomalyPoints] {
+                let frame =
+                    render_detection(&source, &det, method.clone(), "A", "cpu", mode).unwrap();
+                let rendered = serde_json::to_value(frame).unwrap();
+                let columns = rendered["data"]["values"].as_array().unwrap();
+                assert_eq!(columns[0], observed["data"]["values"][0]);
+                assert_eq!(columns.last().unwrap()[1], observed["data"]["values"][1][1]);
+            }
         }
     }
 

@@ -14,6 +14,12 @@ pub const ANOMALY_COL: &str = "anomaly";
 /// This is the primary data exchange format between Go (via FFI) and Rust.
 pub type TimeSeriesData = Vec<[f64; 2]>;
 
+/// Round epoch seconds back to the detector grid. Truncating a floating-point
+/// round trip through seconds can move a sample into the previous millisecond.
+pub fn epoch_millis(seconds: f64) -> i64 {
+    (seconds * 1000.0).round() as i64
+}
+
 /// Columnar time-series input — zero-copy friendly.
 ///
 /// Holds references to timestamp and value slices, allowing FFI callers
@@ -139,4 +145,17 @@ pub enum SeriesCharacteristic {
 pub enum TrendDirection {
     Up,
     Down,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::epoch_millis;
+
+    #[test]
+    fn grafana_milliseconds_survive_conversion_through_epoch_seconds() {
+        for ms in 1_736_469_000_000_i64..1_736_469_001_000 {
+            let nanos = ms * 1_000_000;
+            assert_eq!(epoch_millis(nanos as f64 / 1e9), ms);
+        }
+    }
 }

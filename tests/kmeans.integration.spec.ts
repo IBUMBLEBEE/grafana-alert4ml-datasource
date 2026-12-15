@@ -207,7 +207,39 @@ test.describe('K-means end-to-end', () => {
 // TestData repeats this wave from the Unix epoch, independent of the query range.
 const minuteWave = Array.from({ length: 239 }, (_, i) => (i < 4 ? 100 : 10 + (i % 13)));
 
-async function createKmeansPanel(request: APIRequestContext, page: Page, outputMode: 'alert_signal' | 'visualization') {
+// One day covers six cycles of the synthetic wave for the hourly forecast.
+// Bound training memory in this display test, which shares the load test's plugin process.
+const panelHistoryMs = { kmeans: 3 * 3600000, dynamics: 7 * 86400000, forecast: 86400000 };
+
+const detectorOptions = {
+  kmeans: {
+    supportDetect: 'machine_learning',
+    hyperParams: {
+      anomalyThreshold: 90,
+      trainWindowSecs: 3600,
+      retrainEverySecs: 10800,
+      maxModels: 2,
+      minModelsForAlert: 2,
+      minTrainVectors: 20,
+      maxIterations: 100,
+      seed: 42,
+      persistModel: false,
+      v2: { profile: 'balanced', noiseFilter: true },
+    },
+  },
+  dynamics: { supportDetect: 'baseline', hyperParams: { trend: 'daily' } },
+  forecast: {
+    supportDetect: 'machine_learning',
+    hyperParams: { periods: '1h', numThreads: 1, iterationLimit: 5, seed: 42 },
+  },
+};
+
+async function createDetectionPanel(
+  request: APIRequestContext,
+  page: Page,
+  detectType: keyof typeof detectorOptions,
+  outputMode: 'alert_signal' | 'visualization'
+) {
   const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
   const base = await datasourceByName(request, TESTDATA_DS_NAME);
   const uid = 'zoom-' + Date.now();
@@ -227,22 +259,10 @@ async function createKmeansPanel(request: APIRequestContext, page: Page, outputM
     refId: 'A',
     baseDsUid: base.uid,
     datasource,
-    supportDetect: 'machine_learning',
-    detectType: 'kmeans',
-    hyperParams: {
-      anomalyThreshold: 90,
-      trainWindowSecs: 3600,
-      retrainEverySecs: 10800,
-      maxModels: 2,
-      minModelsForAlert: 2,
-      minTrainVectors: 20,
-      maxIterations: 100,
-      seed: 42,
-      persistModel: false,
-      v2: { profile: 'balanced', noiseFilter: true },
-    },
+    detectType,
+    ...detectorOptions[detectType],
     targets: [target],
-    historyTimeRange: { durationMs: 10800000 },
+    historyTimeRange: { durationMs: panelHistoryMs[detectType] },
     detectIntervalMs: 60000,
     outputMode,
     uniqueKeys: { dashboardUid: uid, panelId: 1, seriesRefId: 'A' },
@@ -273,43 +293,58 @@ async function createKmeansPanel(request: APIRequestContext, page: Page, outputM
     expect(sent.detectIntervalMs).toBe(60000);
     const result = (await res.json()).results.A;
     expect(result.error).toBeUndefined();
-    expect(result.frames).toHaveLength(1);
-    return { start, sent, frame: result.frames[0] };
+    return { start, sent, frames: result.frames };
   }
   return { uid, model, end, readPanel };
 }
 
-test('K-means anomaly markers stay on the original observations in a 30-day auto-interval panel', async ({
-  request,
-  createDataSource,
-  page,
-}) => {
-  test.setTimeout(90_000);
-  await createAlert4MLDataSource(createDataSource);
-  await createTestDataSource(createDataSource);
-  const { uid, readPanel } = await createKmeansPanel(request, page, 'visualization');
-  try {
-    const { sent, frame } = await readPanel(1540, 30 * 24);
-    expect(sent.intervalMs).toBeGreaterThan(sent.detectIntervalMs);
-    expect(frame.schema.fields.map((field: { name: string }) => field.name)).toEqual(['Time', 'value', 'Anomaly']);
-    const [times, values, markers] = frame.data.values as [number[], Array<number | null>, Array<number | null>];
-    expect(times.length).toBeLessThan(30 * 24 * 60);
-    expect(values).toHaveLength(times.length);
-    expect(markers).toHaveLength(times.length);
-    expect(markers).toContain(100);
-    expect(markers).toContain(null);
-    markers.forEach((marker, i) => {
-      if (marker != null) {
-        const timestamp = times[i];
-        expect(values[i], `Line and marker differ at ${timestamp}`).toBe(marker);
-        // Both series must retain the raw sample, even if the bucket mean differs.
-        expect(marker, `Wrong observation at ${timestamp}`).toBe(minuteWave[(timestamp / 60_000) % minuteWave.length]);
+for (const detectType of ['kmeans', 'dynamics', 'forecast'] as const) {
+  test(
+    detectType + ' anomaly markers stay on the original observations in a 30-day auto-interval panel',
+    async ({ request, createDataSource, page }) => {
+      test.setTimeout(90_000);
+      await createAlert4MLDataSource(createDataSource);
+      await createTestDataSource(createDataSource);
+      const { uid, readPanel } = await createDetectionPanel(request, page, detectType, 'visualization');
+      try {
+        const { sent, frames } = await readPanel(1540, 30 * 24);
+        expect(sent.intervalMs).toBeGreaterThan(sent.detectIntervalMs);
+        const fitted = detectType !== 'kmeans';
+        expect(frames).toHaveLength(fitted ? 2 : 1);
+        const [times, values] = frames[0].data.values as [number[], Array<number | null>];
+        const result = frames[fitted ? 1 : 0];
+        if (fitted) {
+          expect(result.data.values[0]).toEqual(times);
+        } else {
+          expect(result.schema.fields.map((field: { name: string }) => field.name)).toEqual([
+            'Time',
+            'value',
+            'Anomaly',
+          ]);
+        }
+        expect(result.schema.fields.at(-1).name).toBe('Anomaly');
+        const markers = result.data.values.at(-1) as Array<number | null>;
+        expect(times.length).toBeLessThan(30 * 24 * 60);
+        expect(values).toHaveLength(times.length);
+        expect(markers).toHaveLength(times.length);
+        expect(markers).toContain(100);
+        expect(markers).toContain(null);
+        markers.forEach((marker, i) => {
+          if (marker != null) {
+            const timestamp = times[i];
+            expect(values[i], `Line and marker differ at ${timestamp}`).toBe(marker);
+            // Both series must retain the raw sample, even if the bucket mean differs.
+            expect(marker, `Wrong observation at ${timestamp}`).toBe(
+              minuteWave[(timestamp / 60_000) % minuteWave.length]
+            );
+          }
+        });
+      } finally {
+        await request.delete('/api/dashboards/uid/' + uid);
       }
-    });
-  } finally {
-    await request.delete('/api/dashboards/uid/' + uid);
-  }
-});
+    }
+  );
+}
 
 test('auto interval changes with zoom and width while overlapping K-means signals stay identical', async ({
   request,
@@ -319,10 +354,11 @@ test('auto interval changes with zoom and width while overlapping K-means signal
   test.setTimeout(90_000);
   await createAlert4MLDataSource(createDataSource);
   await createTestDataSource(createDataSource);
-  const { uid, model, end, readPanel } = await createKmeansPanel(request, page, 'alert_signal');
+  const { uid, model, end, readPanel } = await createDetectionPanel(request, page, 'kmeans', 'alert_signal');
   async function read(width: number, hours: number) {
-    const { start, sent, frame } = await readPanel(width, hours);
-    const [times, flags] = frame.data.values as [number[], number[]];
+    const { start, sent, frames } = await readPanel(width, hours);
+    expect(frames).toHaveLength(1);
+    const [times, flags] = frames[0].data.values as [number[], number[]];
     expect(times).toEqual(Array.from({ length: hours * 60 }, (_, i) => start + i * 60000));
     expect(flags).toHaveLength(times.length);
     expect(flags.every((v) => v === 0 || v === 1)).toBeTruthy();
@@ -369,7 +405,65 @@ test('auto interval changes with zoom and width while overlapping K-means signal
   }
 });
 
-for (const detectType of ['dynamics', 'forecast']) {
+for (const detectType of ['dynamics', 'forecast'] as const) {
+  test(
+    detectType + ' preserves millisecond timestamps on raw and downsampled anomaly markers',
+    async ({ request, createDataSource }) => {
+      await createAlert4MLDataSource(createDataSource);
+      await createTestDataSource(createDataSource);
+      const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
+      const base = await datasourceByName(request, TESTDATA_DS_NAME);
+      const step = 300_000;
+      const end = Date.UTC(2025, 0, 10, 1);
+      const spike = end - step + 500;
+      // The spike is 500 ms off-grid. A 2 ms offset also catches loss during conversion through floating-point seconds.
+      const rows = Array.from({ length: 4 * 288 }, (_, i) => {
+        const time = i === 0 ? spike : end - (i + 1) * step + 2;
+        return new Date(time).toISOString() + ',' + (i === 0 ? 1000 : 10 + (i % 13));
+      }).reverse();
+      const target = {
+        refId: 'A',
+        datasource: base,
+        scenarioId: 'csv_content',
+        csvContent: ['Time,cpu', ...rows].join('\n'),
+      };
+      for (const intervalMs of [step, 6 * step]) {
+        const query = {
+          refId: 'A',
+          datasource,
+          baseDsUid: base.uid,
+          detectType,
+          ...detectorOptions[detectType],
+          targets: [target],
+          historyTimeRange: { durationMs: 3 * 86400000 },
+          detectIntervalMs: step,
+          outputMode: 'visualization',
+          intervalMs,
+          maxDataPoints: 500,
+          uniqueKeys: { dashboardUid: 'milliseconds-' + detectType, panelId: 1, seriesRefId: 'A' },
+        };
+        const res = await request.post('/api/ds/query', {
+          data: { from: String(end - 3600000), to: String(end), queries: [query] },
+        });
+        const result = (await res.json()).results.A;
+        expect(result.error).toBeUndefined();
+        expect(result.frames).toHaveLength(2);
+        const [times, values] = result.frames[0].data.values;
+        const [fitTimes, , , , markers] = result.frames[1].data.values;
+        expect(fitTimes).toEqual(times);
+        if (intervalMs === step) {
+          expect(times).toContain(end - 6 * step + 2);
+        } else {
+          expect(times).toHaveLength(2);
+        }
+        const index = times.indexOf(spike);
+        expect(index).toBeGreaterThanOrEqual(0);
+        expect(values[index]).toBe(1000);
+        expect(markers[index]).toBe(1000);
+      }
+    }
+  );
+
   test(
     detectType + ' preserves a fixed grid and aligned display bounds across midnight',
     async ({ request, createDataSource }) => {
@@ -396,12 +490,8 @@ for (const detectType of ['dynamics', 'forecast']) {
           refId: 'A',
           baseDsUid: base.uid,
           datasource,
-          supportDetect: detectType === 'dynamics' ? 'baseline' : 'machine_learning',
           detectType,
-          hyperParams:
-            detectType === 'dynamics'
-              ? { trend: 'daily' }
-              : { periods: '1h', numThreads: 1, iterationLimit: 5, seed: 42 },
+          ...detectorOptions[detectType],
           targets: [target],
           historyTimeRange: { durationMs: 3 * 86400000 },
           detectIntervalMs: 300000,

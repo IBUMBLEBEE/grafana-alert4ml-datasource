@@ -536,7 +536,8 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             .current
             .timestamps
             .iter()
-            .map(|ts| (ts * 1000.0) as i64)
+            .copied()
+            .map(rsod_core::types::epoch_millis)
             .collect(),
         values: req.current.values.to_vec(),
         observed_values: req.current.values.to_vec(),
