@@ -469,7 +469,7 @@ fn clone_query_response(
     Ok(GrafanaQueryDataResponse { results })
 }
 
-fn trim_response(
+pub(crate) fn trim_response(
     rsp: &GrafanaQueryDataResponse,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -489,7 +489,7 @@ fn trim_response(
     Ok(GrafanaQueryDataResponse { results })
 }
 
-fn merge_responses(
+pub(crate) fn merge_responses(
     left: &GrafanaQueryDataResponse,
     right: &GrafanaQueryDataResponse,
 ) -> rsod_core::Result<GrafanaQueryDataResponse> {

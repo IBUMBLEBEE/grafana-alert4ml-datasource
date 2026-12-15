@@ -400,133 +400,171 @@ async fn process_history_current_dual_query(
             engine.anchor_interval_ms(&query_json.hyper_params)?,
         )?;
 
-    let hist_rsp = history_cache::get_or_fetch_chunked(client, &history_body)
+    let mut hist_rsp = history_cache::get_or_fetch_chunked(client, &history_body)
         .await
         .context("detection history query")?;
-    // Current window stays uncached — it must track the live panel range.
-    let history_points = history_cache::check_points(&hist_rsp, 0)?;
-    let history_bytes = history_cache::response_bytes(&hist_rsp);
-    let mut memory = Reservation::new(history_bytes)?;
-    let mut cur_rsp = history_cache::fetch_uncached(history_points, client, &current_body)
-        .await
-        .context("detection current query")?;
-    memory.resize(history_bytes.saturating_add(history_cache::response_bytes(&cur_rsp)))?;
-
-    let hist_frames = hist_rsp
-        .results
-        .get(&query.ref_id)
-        .map(|r| &r.frames)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let Some(cur_frames) = cur_rsp
-        .results
-        .remove(&query.ref_id)
-        .map(|r| r.frames)
-        .filter(|frames| !frames.is_empty())
-    else {
-        // An empty current range is Grafana NoData, not a datasource error.
-        // Returning no frames lets the alert rule's configured NoData policy
-        // decide the state without manufacturing a normal 0.
-        return Ok((Vec::new(), Vec::new()));
-    };
-
-    let mut new_frames = Vec::new();
-    let mut observed = Vec::new();
-    let history_index = series_index(hist_frames);
-    for f in &cur_frames {
-        if f.fields().is_empty() {
-            continue;
-        }
-        // Match history/current by full series identity; never silently pair
-        // series by response order.
-        let series_key = frame_series_key(f);
-        // Missing history for one series is an unavailable/warming detector,
-        // not a normal result and not a whole-query failure. Empty training
-        // input produces validity=false, rendered as null in AlertSignal.
-        let (hts, hvals) = match history_index.get(&series_key) {
-            Some(SeriesMatch::Unique(i)) => extract_timeseries_preserve_missing(&hist_frames[*i])?,
-            Some(SeriesMatch::Ambiguous) | None => (Vec::new(), Vec::new()),
-        };
-        let (cts, cvals) = extract_timeseries_preserve_missing(f)?;
-
-        let uk_uuid = UniqueKeysUuid {
-            detect_type: &query_json.detect_type,
-            support_detect: &query_json.support_detect,
-            dashboard_uid: &query_json.unique_keys.dashboard_uid,
-            panel_id: query_json.unique_keys.panel_id,
-            series_ref_id: &query_json.unique_keys.series_ref_id,
-            series_name: &series_key,
-        }
-        .to_uuid();
-        let uk_uuid = model_uuid_for_query(
-            &uk_uuid,
-            current_body.interval_ms,
-            &query_json.hyper_params,
-            &query_json.targets,
+    let mut memory = Reservation::new(history_cache::response_bytes(&hist_rsp))?;
+    let mut new_frames = crate::blocks::Parts::default();
+    let mut observed = crate::blocks::Parts::default();
+    let mut cursor = schedule.from;
+    while cursor < schedule.to {
+        let history_points = history_cache::check_points(&hist_rsp, 0)?;
+        let history_bytes = history_cache::response_bytes(&hist_rsp);
+        let hist_frames = hist_rsp
+            .results
+            .get(&query.ref_id)
+            .map(|r| r.frames.as_slice())
+            .unwrap_or_default();
+        let columns = hist_frames
+            .iter()
+            .map(|f| f.fields().len().saturating_sub(1).max(1))
+            .sum();
+        let end = crate::blocks::block_end(
+            &query_plan,
+            cursor,
+            columns,
+            history_points,
+            query_json.render_mode() == RenderMode::AlertSignal,
         )?;
-
-        let hyper_params = query_json.hyper_params.clone();
-        let interval_ms = current_body.interval_ms;
-        let wait = crate::metrics::WORKER_WAIT.start_timer();
-        let permit = DETECTOR_WORKER_LIMIT
-            .clone()
-            .acquire_owned()
-            .await
-            .classify(ErrorKind::Internal, "acquire detector worker")?;
-        wait.observe_duration();
-        let mut cancellation_guard = CancellationGuard::new();
-        let cancelled = cancellation_guard.flag();
-        let storage = client.storage.clone();
-        let detected = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let req = DetectRequest {
-                storage: Some(storage.as_ref()),
-                current: TimeSeriesInput::new(&cts, &cvals),
-                history: TimeSeriesInput::new(&hts, &hvals),
-                hyper_params,
-                uuid: uk_uuid,
-                interval_ms,
-                cancelled: Some(cancelled),
-            };
-            ml_call(|| crate::windows::evaluate(engine, &req, schedule))
-        })
-        .await;
-        cancellation_guard.disarm();
-        let detected = detected.map_err(|e| {
-            if e.is_cancelled() {
-                RsodError::Cancelled
-            } else {
-                RsodError::external(ErrorKind::Internal, "detector worker failed", e)
-            }
-        })?;
-        let Some(DetectOutput { mut result, method }) = detected?? else {
-            continue;
+        let schedule = Schedule {
+            from: cursor,
+            to: end,
+            ..schedule
         };
-        if let Some(diagnostics) = &result.diagnostics {
-            crate::metrics::readiness(&diagnostics.readiness);
-        }
-        if query_json.render_mode() != RenderMode::AlertSignal
-            && query_plan.display_interval_ms > query_plan.detect_interval_ms
-        {
-            result = aggregate_detection_for_display(&result, query_plan.display_interval_ms)?;
-        }
+        let block = crate::tools::body_for_time_range(
+            &current_body,
+            chrono::DateTime::from_timestamp_millis(cursor)
+                .ok_or(RsodError::Validation("invalid block start"))?,
+            chrono::DateTime::from_timestamp_millis(end)
+                .ok_or(RsodError::Validation("invalid block end"))?,
+        )?;
+        let cur_rsp = history_cache::fetch_uncached(history_points, client, &block)
+            .await
+            .context("detection current query")?;
+        let bytes = history_bytes.saturating_add(history_cache::response_bytes(&cur_rsp));
+        memory.resize(bytes)?;
+        let cur_frames = cur_rsp
+            .results
+            .get(&query.ref_id)
+            .map(|r| r.frames.as_slice())
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let history_index = series_index(hist_frames);
+        for f in cur_frames {
+            if f.fields().is_empty() {
+                continue;
+            }
+            // Match history/current by full series identity; never silently pair
+            // series by response order.
+            let series_key = frame_series_key(f);
+            if !seen.insert(series_key.clone()) {
+                return Err(RsodError::Preprocessing(
+                    "ambiguous current series identity".into(),
+                ));
+            }
+            // Missing history for one series is an unavailable/warming detector,
+            // not a normal result and not a whole-query failure. Empty training
+            // input produces validity=false, rendered as null in AlertSignal.
+            let (hts, hvals) = match history_index.get(&series_key) {
+                Some(SeriesMatch::Unique(i)) => {
+                    extract_timeseries_preserve_missing(&hist_frames[*i])?
+                }
+                Some(SeriesMatch::Ambiguous) | None => (Vec::new(), Vec::new()),
+            };
+            let (cts, cvals) = extract_timeseries_preserve_missing(f)?;
 
-        if query_json.render_mode() == RenderMode::Visualization
-            && method != rsod_core::DetectionMethod::Clustering
-        {
-            observed.push(crate::render::observed_frame(f, &result));
+            let uk_uuid = UniqueKeysUuid {
+                detect_type: &query_json.detect_type,
+                support_detect: &query_json.support_detect,
+                dashboard_uid: &query_json.unique_keys.dashboard_uid,
+                panel_id: query_json.unique_keys.panel_id,
+                series_ref_id: &query_json.unique_keys.series_ref_id,
+                series_name: &series_key,
+            }
+            .to_uuid();
+            let uk_uuid = model_uuid_for_query(
+                &uk_uuid,
+                current_body.interval_ms,
+                &query_json.hyper_params,
+                &query_json.targets,
+            )?;
+
+            let hyper_params = query_json.hyper_params.clone();
+            let interval_ms = current_body.interval_ms;
+            let wait = crate::metrics::WORKER_WAIT.start_timer();
+            let permit = DETECTOR_WORKER_LIMIT
+                .clone()
+                .acquire_owned()
+                .await
+                .classify(ErrorKind::Internal, "acquire detector worker")?;
+            wait.observe_duration();
+            let mut cancellation_guard = CancellationGuard::new();
+            let cancelled = cancellation_guard.flag();
+            let storage = client.storage.clone();
+            let detected = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let req = DetectRequest {
+                    storage: Some(storage.as_ref()),
+                    current: TimeSeriesInput::new(&cts, &cvals),
+                    history: TimeSeriesInput::new(&hts, &hvals),
+                    hyper_params,
+                    uuid: uk_uuid,
+                    interval_ms,
+                    cancelled: Some(cancelled),
+                };
+                ml_call(|| crate::windows::evaluate(engine, &req, schedule))
+            })
+            .await;
+            cancellation_guard.disarm();
+            let detected = detected.map_err(|e| {
+                if e.is_cancelled() {
+                    RsodError::Cancelled
+                } else {
+                    RsodError::external(ErrorKind::Internal, "detector worker failed", e)
+                }
+            })?;
+            let Some(DetectOutput { mut result, method }) = detected?? else {
+                continue;
+            };
+            if let Some(diagnostics) = &result.diagnostics {
+                crate::metrics::readiness(&diagnostics.readiness);
+            }
+            if query_json.render_mode() != RenderMode::AlertSignal
+                && query_plan.display_interval_ms > query_plan.detect_interval_ms
+            {
+                result = aggregate_detection_for_display(&result, query_plan.display_interval_ms)?;
+            }
+
+            if query_json.render_mode() == RenderMode::Visualization
+                && method != rsod_core::DetectionMethod::Clustering
+            {
+                observed.push(
+                    series_key.clone(),
+                    crate::render::observed_frame(f, &result),
+                )?;
+            }
+            let series_name = series_display_name(f, &query_json.series_label);
+            new_frames.push(
+                series_key,
+                render_detection(
+                    f,
+                    &result,
+                    method,
+                    &query.ref_id,
+                    &series_name,
+                    query_json.render_mode(),
+                )?,
+            )?;
         }
-        let series_name = series_display_name(f, &query_json.series_label);
-        new_frames.push(render_detection(
-            f,
-            &result,
-            method,
-            &query.ref_id,
-            &series_name,
-            query_json.render_mode(),
-        )?);
+        cursor = end;
+        if cursor < query_plan.eval_range.to.timestamp_millis() {
+            memory.resize(bytes.saturating_mul(3))?;
+            hist_rsp =
+                crate::blocks::advance(&hist_rsp, &cur_rsp, schedule, current_body.interval_ms)?;
+            memory.resize(history_cache::response_bytes(&hist_rsp))?;
+        }
     }
-    Ok((new_frames, observed))
+    Ok((new_frames.finish()?, observed.finish()?))
 }
 
 /// Build fixed-resolution history/current upstream query bodies.

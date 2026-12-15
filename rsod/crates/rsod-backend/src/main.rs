@@ -6,6 +6,7 @@
 #[cfg(panic = "abort")]
 compile_error!("rsod-backend requires panic=unwind for per-query panic isolation");
 
+mod blocks;
 mod client;
 mod config;
 mod contract;
