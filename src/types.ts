@@ -178,15 +178,22 @@ export interface DynamicsParams {
   transitionMinutes?: number;
 }
 
+export type ForecastIntervalMode = 'standard' | 'calibrated' | 'dynamic' | 'holdout' | 'adaptive';
+
 export interface ForecastParams {
+  intervalMode?: ForecastIntervalMode;
+  detectPatterns?: boolean;
   modelName?: string;
   periods?: string;
   uuid?: string;
   stdDevMultiplier?: number;
   allowNegativeBounds?: boolean;
+  calibrateIntervals?: boolean;
   // PerpetualBooster advanced parameters
   budget?: number;
   numThreads?: number;
+  nLags?: number;
+  /** Older saved dashboards. Prefer nLags when both are present. */
   nlags?: number;
   maxBin?: number;
   iterationLimit?: number | null;
@@ -204,7 +211,7 @@ export const DEFAULT_FORECAST_PARAMS: ForecastParams = {
   allowNegativeBounds: false,
   budget: 1.0,
   numThreads: 1,
-  nlags: 5,
+  nLags: 5,
   maxBin: 255,
   iterationLimit: null,
   timeout: null,

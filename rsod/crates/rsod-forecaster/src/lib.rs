@@ -1,8 +1,12 @@
+mod adaptive;
 mod engine;
+mod intervals;
+pub use intervals::IntervalMode;
 
 use chrono::{DateTime, Datelike, Timelike};
 use perpetual::booster::config::BoosterIO;
 use perpetual::{objective::Objective, Matrix, PerpetualBooster};
+use rsod_core::types::ForecastDiagnostics;
 use rsod_core::ModelStorage;
 use rsod_core::{DetectionResult, ErrorKind, ExternalResultExt, RsodError, TimeSeriesInput};
 use serde::{Deserialize, Serialize};
@@ -149,6 +153,7 @@ fn extract_features(
     current: TimeSeriesInput<'_>,
     periods: &[usize],
     n_lags: usize,
+    step_ms: Option<i64>,
 ) -> (Vec<f64>, Vec<f64>, usize) {
     let width = 19 + periods.len() + n_lags;
     let mut train = vec![f64::NAN; history.len() * width];
@@ -168,7 +173,11 @@ fn extract_features(
         } else {
             (&mut score, i - history.len(), current.len())
         };
-        let mut set = |col: usize, value: f64| matrix[col * rows + row] = value;
+        let mut set = |col: usize, value: f64| {
+            if value.is_finite() {
+                matrix[col * rows + row] = value;
+            }
+        };
         let hour = calendar_hour(time);
         if last_hour != Some(hour) {
             calendar = calendar_features(hour);
@@ -194,30 +203,27 @@ fn extract_features(
             previous
         };
         set(18, ewm);
-        for (col, lag) in periods.iter().copied().chain(1..=n_lags).enumerate() {
-            if let Some(index) = i.checked_sub(lag) {
-                set(19 + col, values[index]);
+        for lag in 1..=n_lags.min(i) {
+            set(19 + periods.len() + lag - 1, values[i - lag]);
+        }
+    }
+    if !periods.is_empty() {
+        let times = [history.timestamps, current.timestamps].concat();
+        for (col, &lag) in periods.iter().enumerate() {
+            for (i, previous) in lag_pairs(&times, lag, step_ms) {
+                let x = values[previous];
+                if !x.is_finite() {
+                    continue;
+                }
+                if i < history.len() {
+                    train[(19 + col) * history.len() + i] = x;
+                } else {
+                    score[(19 + col) * current.len() + (i - history.len())] = x;
+                }
             }
         }
     }
     (train, score, width)
-}
-
-/// Calculate residual standard deviation
-fn calculate_residual_std(targets: &[f64], predictions: &[f64]) -> f64 {
-    if targets.len() != predictions.len() || targets.is_empty() {
-        return 0.0;
-    }
-
-    let residuals = targets
-        .iter()
-        .zip(predictions)
-        .map(|(actual, pred)| actual - pred);
-    let residual_mean = residuals.clone().sum::<f64>() / targets.len() as f64;
-    let residual_variance =
-        residuals.map(|r| (r - residual_mean).powi(2)).sum::<f64>() / (targets.len() - 1) as f64;
-
-    residual_variance.sqrt().max(0.0)
 }
 
 /// Convenience function for training and prediction
@@ -244,6 +250,28 @@ pub fn forecast_with_storage(
     options: &ForecasterOptions,
     storage: Option<&dyn ModelStorage>,
 ) -> rsod_core::Result<DetectionResult> {
+    forecast_impl(
+        data,
+        history_data,
+        options,
+        storage,
+        IntervalMode::Standard,
+        false,
+        None,
+    )
+}
+
+// Calibrate against a chronological holdout of the available history at each
+// model anchor. Neither fit is allowed to see labels from the evaluation block.
+fn forecast_impl(
+    data: TimeSeriesInput<'_>,
+    history_data: TimeSeriesInput<'_>,
+    options: &ForecasterOptions,
+    storage: Option<&dyn ModelStorage>,
+    mode: IntervalMode,
+    detect_patterns: bool,
+    step_ms: Option<i64>,
+) -> rsod_core::Result<DetectionResult> {
     let storage = storage.filter(|_| !options.uuid.is_empty());
     let n_lags = options.n_lags.unwrap_or(24);
     let std_dev_multiplier = options.std_dev_multiplier.unwrap_or(2.0);
@@ -258,12 +286,6 @@ pub fn forecast_with_storage(
         return Err(RsodError::Validation(
             "forecast periods must span at least one sample",
         ));
-    }
-    if history_data.len() < n_lags.max(2) {
-        return Err(RsodError::InsufficientData {
-            need: n_lags.max(2),
-            got: history_data.len(),
-        });
     }
     if data.is_empty() {
         return Err(RsodError::EmptyData);
@@ -293,21 +315,263 @@ pub fn forecast_with_storage(
             "forecast matrices exceed 256 MiB".into(),
         ));
     }
-    let model_key = format!(
-        "forecast:v3:{n_lags}:{:?}:{}",
-        options.periods, options.uuid
-    );
-    let (history_features, data_features, width) =
-        extract_features(history_data, data, &options.periods, n_lags);
-    let history_targets = history_data.values;
+    let usable = history_data.values.iter().filter(|v| v.is_finite()).count();
+    let mut stats = ForecastDiagnostics {
+        history_points: history_data.len(),
+        usable_history: usable,
+        period_pairs: options
+            .periods
+            .iter()
+            .map(|&lag| (lag, training_pairs(history_data, lag, step_ms)))
+            .collect(),
+        n_lags,
+        interval_mode: mode.name().into(),
+        calibration_enabled: mode.needs_holdout(),
+        ..Default::default()
+    };
+    let attach = |mut result: DetectionResult, stats: ForecastDiagnostics| {
+        if let Some(info) = &mut result.diagnostics {
+            info.forecast = Some(stats);
+        }
+        Ok(result)
+    };
+    let mut mode = mode;
+    let mut pattern_step = None;
+    if mode == IntervalMode::Adaptive {
+        let step = step_ms.filter(|s| *s > 0).ok_or(RsodError::Validation(
+            "adaptive counts need a detection interval",
+        ))?;
+        if usable < adaptive::MIN_HISTORY {
+            return attach(
+                DetectionResult::warming_up(
+                    data,
+                    "Adaptive counts need at least 21 finite history points",
+                )?,
+                stats,
+            );
+        }
+        if !adaptive::dense(history_data.values, usable) {
+            mode = IntervalMode::Dynamic;
+            stats.calibration_enabled = false;
+            stats.adaptive_path = Some("sparse counts, dynamic interval".into());
+        } else {
+            pattern_step = detect_patterns.then_some(step);
+            stats.patterns_enabled = detect_patterns;
+            if usable < 200 {
+                stats.calibration_enabled = false;
+                stats.adaptive_path = Some("short history, previous value".into());
+                let mut result = adaptive::persistence(history_data, data, step)?;
+                if detect_patterns {
+                    stats.latest_pattern =
+                        adaptive::apply_patterns(history_data, &mut result, step, false);
+                }
+                return attach(result, stats);
+            }
+            stats.adaptive_path = Some("separate residual tails".into());
+        }
+    }
+    if usable < n_lags.max(2) {
+        return attach(
+            DetectionResult::warming_up(
+                data,
+                "Not enough finite training observations for Forecast",
+            )?,
+            stats,
+        );
+    }
+    if !matches!(mode, IntervalMode::Dynamic | IntervalMode::Adaptive)
+        && (!std_dev_multiplier.is_finite() || std_dev_multiplier <= 0.)
+    {
+        return Err(RsodError::Validation(
+            "Forecast standard deviation multiplier must be positive",
+        ));
+    }
+    let mut holdout = if mode.needs_holdout() {
+        let errors = holdout_residuals(history_data, options, storage, &mut stats, step_ms)?;
+        if errors.len() < MIN_CALIBRATION {
+            let cold = DetectionResult::warming_up(
+                data,
+                "Forecast calibration needs at least 100 training and 100 held-out observations",
+            )?;
+            return attach(cold, stats);
+        }
+        errors
+    } else {
+        Vec::new()
+    };
+    let prediction = predict(
+        data,
+        history_data,
+        options,
+        storage,
+        mode != IntervalMode::Holdout,
+        step_ms,
+    )?;
+    let interval = intervals::Interval::fit(
+        mode,
+        &prediction.training_residuals,
+        &mut holdout,
+        std_dev_multiplier,
+        allow_negative_bounds,
+    )?;
+    stats.interval_sigma = Some(interval.sigma);
+    let (lower, upper) = prediction
+        .values
+        .iter()
+        .map(|&p| interval.bounds(p))
+        .unzip();
+    let mut result = DetectionResult::from_bounds(
+        data.timestamps
+            .iter()
+            .copied()
+            .map(rsod_core::types::epoch_millis)
+            .collect(),
+        data.values.to_vec(),
+        prediction.values,
+        lower,
+        upper,
+        "Forecast prediction or interval unavailable",
+    )?;
+    if let Some(step) = pattern_step {
+        stats.latest_pattern = adaptive::apply_patterns(history_data, &mut result, step, true);
+    }
+    attach(result, stats)
+}
+
+// Grafana periods represent durations. Use a monotone cursor so a missing
+// row cannot shift every later seasonal feature. Standalone callers without
+// a sampling interval continue to express periods in rows.
+fn lag_pairs(
+    times: &[f64],
+    lag: usize,
+    step_ms: Option<i64>,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    use rsod_core::types::epoch_millis;
+    let mut previous = 0;
+    let duration = step_ms.and_then(|step| step.checked_mul(i64::try_from(lag).ok()?));
+    times.iter().enumerate().filter_map(move |(i, &time)| {
+        if step_ms.is_none() {
+            return Some((i, i.checked_sub(lag)?));
+        }
+        let target = epoch_millis(time).checked_sub(duration?)?;
+        while previous < i && epoch_millis(times[previous]) < target {
+            previous += 1;
+        }
+        (previous < i && epoch_millis(times[previous]) == target).then_some((i, previous))
+    })
+}
+
+fn training_pairs(history: TimeSeriesInput<'_>, lag: usize, step_ms: Option<i64>) -> usize {
+    lag_pairs(history.timestamps, lag, step_ms)
+        .filter(|&(i, j)| history.values[i].is_finite() && history.values[j].is_finite())
+        .count()
+}
+
+const MIN_CALIBRATION: usize = 100;
+
+fn holdout_residuals(
+    history: TimeSeriesInput<'_>,
+    options: &ForecasterOptions,
+    storage: Option<&dyn ModelStorage>,
+    stats: &mut ForecastDiagnostics,
+    step_ms: Option<i64>,
+) -> rsod_core::Result<Vec<f64>> {
+    let n = history.len();
+    let holdout = (n / 5).clamp(MIN_CALIBRATION, 2048);
+    let cut = n.saturating_sub(holdout);
+    let train = TimeSeriesInput::new(&history.timestamps[..cut], &history.values[..cut]);
+    let test = TimeSeriesInput::new(&history.timestamps[cut..], &history.values[cut..]);
+    if train.values.iter().filter(|v| v.is_finite()).count() < options.n_lags.unwrap_or(24).max(100)
+        || test.values.iter().filter(|v| v.is_finite()).count() < MIN_CALIBRATION
+    {
+        return Ok(Vec::new());
+    }
+    let mut prefix = options.clone();
+    // A separate slot prevents the prefix fit from evicting the full-history fit.
+    prefix.uuid.push_str(":calibration");
+    let pred = predict(test, train, &prefix, storage, false, step_ms)?.values;
+    let mut errors = Vec::new();
+    let mut prev_absolute = 0.;
+    let mut model_absolute = 0.;
+    let mut paired = 0;
+    for (i, estimate) in pred.into_iter().enumerate() {
+        let error = test.values[i] - estimate;
+        if error.is_finite() {
+            errors.push(error);
+            let naive_error = test.values[i] - history.values[cut + i - 1];
+            if naive_error.is_finite() {
+                prev_absolute += naive_error.abs();
+                model_absolute += error.abs();
+                paired += 1;
+            }
+        }
+    }
+    stats.calibration_points = errors.len();
+    if paired > 0 {
+        stats.holdout_mae = Some(model_absolute / paired as f64);
+        stats.previous_value_mae = Some(prev_absolute / paired as f64);
+    }
+    Ok(errors)
+}
+
+struct PointForecast {
+    values: Vec<f64>,
+    training_residuals: Vec<f64>,
+}
+
+fn predict(
+    data: TimeSeriesInput<'_>,
+    history_data: TimeSeriesInput<'_>,
+    options: &ForecasterOptions,
+    storage: Option<&dyn ModelStorage>,
+    collect_residuals: bool,
+    step_ms: Option<i64>,
+) -> rsod_core::Result<PointForecast> {
+    let n_lags = options.n_lags.unwrap_or(24);
+    // Check the actual training prefix separately for both fits. A lag
+    // observed only in the holdout cannot become a training feature.
+    let periods: Vec<_> = options
+        .periods
+        .iter()
+        .copied()
+        .filter(|&lag| training_pairs(history_data, lag, step_ms) > 0)
+        .collect();
+    let model_key = format!("forecast:v3:{n_lags}:{:?}:{}", periods, options.uuid);
+    let (mut history_features, data_features, width) =
+        extract_features(history_data, data, &periods, n_lags, step_ms);
+    // Keep the original time grid for lag features, then omit missing labels
+    // from each column of the column-major training matrix.
+    let mut history_targets = history_data.values;
+    let finite;
+    if history_targets.iter().any(|v| !v.is_finite()) {
+        let mut row = 0;
+        history_features.retain(|_| {
+            let keep = history_targets[row % history_targets.len()].is_finite();
+            row += 1;
+            keep
+        });
+        finite = history_targets
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect::<Vec<_>>();
+        history_targets = &finite;
+    }
     let matrix = Matrix::new(&data_features, data.len(), width);
-    let matrix_history = Matrix::new(&history_features, history_data.len(), width);
+    let matrix_history = Matrix::new(&history_features, history_targets.len(), width);
 
     // One replaceable slot per model. Backfills and different anchors must
     // invalidate the booster even when all query options are unchanged.
     let mut hash = blake3::Hasher::new();
     // Node capacity can affect training. Invalidate older boosters in place.
     hash.update(&BOOSTER_MEMORY_GB.to_le_bytes());
+    if let Some(step) = step_ms {
+        hash.update(b"timestamp-periods");
+        hash.update(&step.to_le_bytes());
+    }
+    if history_data.len() != history_targets.len() {
+        hash.update(b"finite-labels");
+    }
     hash.update(bytemuck::cast_slice(history_data.timestamps));
     hash.update(bytemuck::cast_slice(history_data.values));
     let fingerprint = hash.finalize();
@@ -346,70 +610,19 @@ pub fn forecast_with_storage(
         }
         model
     };
-    // Residual std must be computed on the training set (history), not on the
-    // current evaluation window — using current-data residuals would be data leakage.
-    let history_pred = model.predict(&matrix_history, true);
-    let residual_std = calculate_residual_std(history_targets, &history_pred);
-    let pred = model.predict(&matrix, true);
-
-    Ok(compute_anomaly(
-        data.timestamps,
-        data.values,
-        pred,
-        residual_std,
-        std_dev_multiplier,
-        allow_negative_bounds,
-    ))
-}
-
-fn compute_anomaly(
-    timestamps: &[f64],
-    values: &[f64],
-    pred: Vec<f64>,
-    residual_std: f64,
-    std_dev_multiplier: f64,
-    allow_negative_bounds: bool,
-) -> DetectionResult {
-    let n = timestamps.len();
-    let margin = std_dev_multiplier * residual_std;
-
-    let mut result_timestamps = Vec::with_capacity(n);
-    let mut anomalies = Vec::with_capacity(n);
-    let mut upper = Vec::with_capacity(n);
-    let mut lower = Vec::with_capacity(n);
-
-    for i in 0..n {
-        result_timestamps.push(rsod_core::types::epoch_millis(timestamps[i]));
-
-        let ub = pred[i] + margin;
-        let lb = if allow_negative_bounds {
-            pred[i] - margin
-        } else {
-            (pred[i] - margin).max(0.0)
-        };
-        upper.push(ub);
-        lower.push(lb);
-
-        anomalies.push(
-            if values[i].is_finite() && (values[i] < lb || values[i] > ub) {
-                1.0
-            } else {
-                0.0
-            },
-        );
-    }
-
-    DetectionResult {
-        timestamps: result_timestamps,
-        values: pred,
-        observed_values: values.to_vec(),
-        anomalies,
-        scores: None,
-        validity: None,
-        diagnostics: None,
-        upper_bound: Some(upper),
-        lower_bound: Some(lower),
-    }
+    let training_residuals = if collect_residuals {
+        let mut residuals = model.predict(&matrix_history, true);
+        for (value, target) in residuals.iter_mut().zip(history_targets) {
+            *value = target - *value;
+        }
+        residuals
+    } else {
+        Vec::new()
+    };
+    Ok(PointForecast {
+        values: model.predict(&matrix, true),
+        training_residuals,
+    })
 }
 
 /// Completed training runs and successfully reused models.
@@ -422,6 +635,56 @@ mod tests {
     use rsod_core::OwnedTimeSeries;
     use rsod_utils::eval::{self, ForecastMetrics};
 
+    #[test]
+    fn calibration_is_causal_and_requires_usable_history() {
+        let times: Vec<_> = (0..202).map(|t| t as f64 * 300.).collect();
+        let vals: Vec<_> = (0..200).map(|i| (i % 19) as f64).collect();
+        let opts = ForecasterOptions {
+            periods: vec![12, 200],
+            iteration_limit: Some(4),
+            ..Default::default()
+        };
+        let detect = |n, x| {
+            forecast_impl(
+                TimeSeriesInput::new(&times[200..], &[x, f64::NAN]),
+                TimeSeriesInput::new(&times[..n], &vals[..n]),
+                &opts,
+                None,
+                IntervalMode::Calibrated,
+                false,
+                Some(300000),
+            )
+            .unwrap()
+        };
+        let cold = detect(199, 0.);
+        assert_eq!(cold.validity.unwrap(), [false, false]);
+        assert_eq!(
+            cold.diagnostics.unwrap().readiness,
+            rsod_core::DetectionReadiness::WarmingUp
+        );
+        let a = detect(200, 3.);
+        let legacy = forecast(
+            TimeSeriesInput::new(&times[200..], &[3., f64::NAN]),
+            TimeSeriesInput::new(&times[..200], &vals),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(a.values, legacy.values);
+        assert!(a.lower_bound.as_ref().unwrap()[0] <= legacy.lower_bound.unwrap()[0]);
+        assert!(a.upper_bound.as_ref().unwrap()[0] >= legacy.upper_bound.unwrap()[0]);
+        let b = detect(200, 1e6);
+        assert_eq!(a.validity.unwrap(), [true, false]);
+        assert_eq!(a.values[0], b.values[0]);
+        assert_eq!(a.upper_bound.unwrap()[0], b.upper_bound.unwrap()[0]);
+        assert_eq!(a.lower_bound.unwrap()[0], b.lower_bound.unwrap()[0]);
+        assert_eq!(b.anomalies[0], 1.);
+        let stats = a.diagnostics.unwrap().forecast.unwrap();
+        assert_eq!(stats.calibration_points, 100);
+        assert_eq!(stats.period_pairs, [(12, 188), (200, 0)]);
+        assert!(stats.holdout_mae.unwrap().is_finite());
+        assert!(stats.previous_value_mae.unwrap().is_finite());
+    }
+
     const CURRENT_FIXTURE: &str = "realAdExchange/p24h7d_anom_curr_exchange2_cpm.csv";
     const HISTORY_FIXTURE: &str = "realAdExchange/p24h7d_clean_hist_exchange2_cpm.csv";
 
@@ -430,7 +693,7 @@ mod tests {
         const MIDNIGHT: f64 = 1_735_689_600.; // 2025-01-01 UTC
         let history = TimeSeriesInput::new(&[MIDNIGHT - 60., MIDNIGHT], &[3., 4.]);
         let current = TimeSeriesInput::new(&[MIDNIGHT + 60., MIDNIGHT + 3600.], &[5., 6.]);
-        let (train, score, _) = extract_features(history, current, &[], 0);
+        let (train, score, _) = extract_features(history, current, &[], 0, None);
         assert_eq!(&train[..2], &[1., 0.]);
         assert_eq!(&train[6..8], &[1., 0.]);
         assert_eq!(&score[..2], &[0., 1. / 23.]);
@@ -443,10 +706,28 @@ mod tests {
     }
 
     #[test]
+    fn seasonal_features_match_elapsed_time_across_missing_rows() {
+        let history = TimeSeriesInput::new(&[0., 300., 900.], &[10., 20., 40.]);
+        assert_eq!(training_pairs(history, 2, Some(300000)), 1);
+        assert_eq!(training_pairs(history, 2, Some(60000)), 0);
+        let current = TimeSeriesInput::new(&[1200., 1500.], &[50., 60.]);
+        let (train, score, _) = extract_features(history, current, &[2], 0, Some(300000));
+        assert_eq!(train[19 * 3 + 2], 20.);
+        assert!(score[19 * 2].is_nan());
+        assert_eq!(score[19 * 2 + 1], 40.);
+    }
+
+    #[test]
     fn current_target_cannot_change_its_own_features() {
         let history = TimeSeriesInput::new(&[1., 2., 3.], &[1., 2., 3.]);
         let extract = |values: &[f64]| {
-            extract_features(history, TimeSeriesInput::new(&[4., 5.], values), &[1, 3], 2)
+            extract_features(
+                history,
+                TimeSeriesInput::new(&[4., 5.], values),
+                &[1, 3],
+                2,
+                None,
+            )
         };
         let (_, a, width) = extract(&[4., 5.]);
         let (_, b, _) = extract(&[400., 500.]);

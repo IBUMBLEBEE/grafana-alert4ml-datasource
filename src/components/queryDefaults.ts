@@ -6,9 +6,14 @@ import {
   DEFAULT_BASELINE_HISTORY,
   DEFAULT_DYNAMICS_PARAMS,
   DEFAULT_FORECAST_PARAMS,
+  ForecastParams,
   DEFAULT_KMEANS_HISTORY,
   DEFAULT_KMEANS_PARAMS,
 } from '../types';
+
+export function normalizeForecastParams({ nlags, ...params }: ForecastParams): ForecastParams {
+  return nlags == null ? params : { ...params, nLags: params.nLags ?? nlags };
+}
 
 export function modelDefaults(type: string) {
   if (type === Alert4MLBaselineDetectType.Dynamics) {
@@ -41,6 +46,7 @@ export function normalizeQuery(query: Alert4MLQuery): Alert4MLQuery {
       ? Alert4MLBaselineDetectType.Dynamics
       : Alert4MLDetectType.Kmeans);
   const defaults = modelDefaults(detectType);
+  const hyperParams = query.hyperParams ?? defaults.hyperParams;
   return {
     ...query,
     detectType,
@@ -49,7 +55,8 @@ export function normalizeQuery(query: Alert4MLQuery): Alert4MLQuery {
       (detectType === Alert4MLBaselineDetectType.Dynamics
         ? Alert4MLSupportDetect.Baseline
         : Alert4MLSupportDetect.MachineLearning),
-    hyperParams: query.hyperParams ?? defaults.hyperParams,
+    hyperParams:
+      detectType === Alert4MLDetectType.Forecast ? normalizeForecastParams(hyperParams as ForecastParams) : hyperParams,
     historyTimeRange: query.historyTimeRange ?? defaults.historyTimeRange,
     targets: query.targets ?? [],
     detectIntervalMs: query.detectIntervalMs || 60_000,

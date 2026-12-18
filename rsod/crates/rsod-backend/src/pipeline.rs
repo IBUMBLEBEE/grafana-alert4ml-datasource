@@ -483,6 +483,7 @@ async fn process_history_current_dual_query(
             }
             .to_uuid();
             let uk_uuid = model_uuid_for_query(
+                engine.name(),
                 &uk_uuid,
                 current_body.interval_ms,
                 &query_json.hyper_params,
@@ -679,17 +680,37 @@ fn kmeans_training_hyper_params(hyper_params: &serde_json::Value) -> serde_json:
     training_params
 }
 
-/// Derive a K-means model key from every training-affecting input. This keeps
-/// persisted ensembles isolated when the fixed step, training configuration,
-/// or upstream query changes while allowing inference-only threshold tuning to
-/// reuse the existing ensemble.
+/// Keep inference settings out of persistent model keys. Window results
+/// still use the complete query, including bounds, in windows::evaluate.
 fn model_uuid_for_query(
+    algorithm: &str,
     base_uuid: &str,
     detect_interval_ms: i64,
     hyper_params: &serde_json::Value,
     targets: &[serde_json::Value],
 ) -> rsod_core::Result<String> {
-    let training_hyper_params = kmeans_training_hyper_params(hyper_params);
+    let training_hyper_params = if algorithm == crate::contract::constant::DETECT_TYPE_FORECAST {
+        let mut training = hyper_params.clone();
+        if let Some(params) = training.as_object_mut() {
+            for key in [
+                "intervalMode",
+                "detectPatterns",
+                "stdDevMultiplier",
+                "allowNegativeBounds",
+                "calibrateIntervals",
+            ] {
+                params.remove(key);
+            }
+            if let Some(legacy) = params.remove("nlags") {
+                if params.get("nLags").is_none_or(Value::is_null) {
+                    params.insert("nLags".into(), legacy);
+                }
+            }
+        }
+        training
+    } else {
+        kmeans_training_hyper_params(hyper_params)
+    };
     let hyper_params = serde_json::to_string(&training_hyper_params).classify(
         ErrorKind::Model,
         "failed to serialize model hyperparameters",
@@ -766,9 +787,40 @@ mod tests {
     }
 
     #[test]
+    fn forecast_model_identity_excludes_interval_settings_and_normalizes_lags() {
+        let id = |params| {
+            model_uuid_for_query(
+                "forecast",
+                "c138e166-a5c0-5c75-9528-da1950d6a57e",
+                300000,
+                &params,
+                &[],
+            )
+            .unwrap()
+        };
+        let original = id(serde_json::json!({"nlags":12,"stdDevMultiplier":3}));
+        assert_eq!(
+            original,
+            id(serde_json::json!({"nLags":12,"nlags":5,"intervalMode":"dynamic"}))
+        );
+        assert_eq!(
+            original,
+            id(
+                serde_json::json!({"nLags":12,"calibrateIntervals":true,"allowNegativeBounds":true})
+            )
+        );
+        assert_ne!(original, id(serde_json::json!({"nLags":5})));
+        assert_ne!(
+            original,
+            id(serde_json::json!({"nLags":12,"iterationLimit":32}))
+        );
+    }
+
+    #[test]
     fn kmeans_model_identity_changes_with_step_config_and_query() {
         let base = "c138e166-a5c0-5c75-9528-da1950d6a57e";
         let original = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 18}),
@@ -776,6 +828,7 @@ mod tests {
         )
         .unwrap();
         let different_step = model_uuid_for_query(
+            "kmeans",
             base,
             300_000,
             &serde_json::json!({"maxModels": 18}),
@@ -783,6 +836,7 @@ mod tests {
         )
         .unwrap();
         let different_config = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 2}),
@@ -790,6 +844,7 @@ mod tests {
         )
         .unwrap();
         let different_query = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 18}),
@@ -805,6 +860,7 @@ mod tests {
     fn kmeans_model_identity_ignores_inference_only_anomaly_threshold() {
         let base = "c138e166-a5c0-5c75-9528-da1950d6a57e";
         let strict = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 18, "anomalyThreshold": 99}),
@@ -812,6 +868,7 @@ mod tests {
         )
         .unwrap();
         let sensitive = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 18, "anomalyThreshold": 90}),
@@ -819,6 +876,7 @@ mod tests {
         )
         .unwrap();
         let omitted = model_uuid_for_query(
+            "kmeans",
             base,
             60_000,
             &serde_json::json!({"maxModels": 18}),

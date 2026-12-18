@@ -9,7 +9,7 @@ use rsod_core::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{forecast_with_storage, ForecasterOptions};
+use crate::{forecast_impl, ForecasterOptions, IntervalMode};
 
 /// Forecast hyper-parameters with Go-side defaults (frontend camelCase wire).
 #[derive(Clone, Debug)]
@@ -23,6 +23,8 @@ pub struct ForecastHyperParams {
     pub n_lags: usize,
     pub std_dev_multiplier: f64,
     pub allow_negative_bounds: bool,
+    pub interval_mode: IntervalMode,
+    pub detect_patterns: bool,
     pub max_bin: u16,
     pub iteration_limit: Option<i64>,
     pub timeout: Option<i64>,
@@ -44,6 +46,8 @@ impl Default for ForecastHyperParams {
             n_lags: 5,
             std_dev_multiplier: 2.0,
             allow_negative_bounds: false,
+            interval_mode: IntervalMode::Standard,
+            detect_patterns: true,
             max_bin: 255,
             iteration_limit: None,
             timeout: None,
@@ -73,10 +77,19 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
         num_threads: Option<usize>,
         #[serde(rename = "nLags", default)]
         n_lags: Option<usize>,
+        // Old editors saved lowercase nlags. Both spellings may coexist.
+        #[serde(default)]
+        nlags: Option<usize>,
+        #[serde(rename = "intervalMode", default)]
+        interval_mode: Option<IntervalMode>,
+        #[serde(rename = "detectPatterns", default)]
+        detect_patterns: Option<bool>,
         #[serde(rename = "stdDevMultiplier", default)]
         std_dev_multiplier: Option<f64>,
         #[serde(rename = "allowNegativeBounds", default)]
         allow_negative_bounds: Option<bool>,
+        #[serde(rename = "calibrateIntervals", default)]
+        calibrate_intervals: bool,
         #[serde(rename = "maxBin", default)]
         max_bin: Option<u16>,
         #[serde(rename = "iterationLimit", default)]
@@ -110,7 +123,7 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     if let Some(v) = raw.num_threads {
         p.num_threads = v;
     }
-    if let Some(v) = raw.n_lags {
+    if let Some(v) = raw.n_lags.or(raw.nlags) {
         p.n_lags = v;
     }
     if let Some(v) = raw.std_dev_multiplier {
@@ -122,6 +135,12 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     if let Some(v) = raw.max_bin {
         p.max_bin = v;
     }
+    p.detect_patterns = raw.detect_patterns.unwrap_or(true);
+    p.interval_mode = raw.interval_mode.unwrap_or(if raw.calibrate_intervals {
+        IntervalMode::Calibrated
+    } else {
+        IntervalMode::Standard
+    });
     p.iteration_limit = raw.iteration_limit;
     p.timeout = raw.timeout;
     p.stopping_rounds = raw.stopping_rounds;
@@ -221,7 +240,15 @@ impl Detector for ForecastEngine {
             log_iterations: fp.log_iterations.map(|v| v as usize),
         };
 
-        let result = forecast_with_storage(req.current, req.history, &options, req.storage)?;
+        let result = forecast_impl(
+            req.current,
+            req.history,
+            &options,
+            req.storage,
+            fp.interval_mode,
+            fp.detect_patterns,
+            Some(req.interval_ms),
+        )?;
         Ok(DetectOutput {
             result,
             method: DetectionMethod::Forecast,
@@ -244,6 +271,37 @@ pub fn force_link() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_is_opt_in() {
+        let saved = parse_forecast_hyper_params(&serde_json::json!({})).unwrap();
+        assert_eq!(saved.interval_mode, IntervalMode::Standard);
+        let enabled =
+            parse_forecast_hyper_params(&serde_json::json!({"calibrateIntervals":true})).unwrap();
+        assert_eq!(enabled.interval_mode, IntervalMode::Calibrated);
+        let explicit = parse_forecast_hyper_params(
+            &serde_json::json!({"intervalMode":"dynamic","calibrateIntervals":true}),
+        )
+        .unwrap();
+        assert_eq!(explicit.interval_mode, IntervalMode::Dynamic);
+        assert!(
+            parse_forecast_hyper_params(&serde_json::json!({"intervalMode":"invalid"})).is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_lags_override_saved_lowercase_field() {
+        use serde_json::json;
+        for (params, n) in [
+            (json!({}), 5),
+            (json!({"nlags":12}), 12),
+            (json!({"nLags":0,"nlags":5}), 0),
+            (json!({"nLags":12,"nlags":5}), 12),
+        ] {
+            assert_eq!(parse_forecast_hyper_params(&params).unwrap().n_lags, n);
+        }
+        assert!(parse_forecast_hyper_params(&json!({"nlags":-1})).is_err());
+    }
 
     #[test]
     fn parse_accepts_integer_log_iterations() {

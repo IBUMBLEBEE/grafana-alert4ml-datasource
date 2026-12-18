@@ -26,6 +26,8 @@ K-means rollout guidance: [migration and rollback](docs/kmeans-migration-guide.m
 [replay and capacity validation](docs/kmeans-validation-and-capacity.md) ·
 [optional V2 strategies and measured trade-offs](docs/kmeans-v2.md)
 
+[Detector readiness, null signals and optional interval calibration](docs/detector-readiness.md)
+
 ## Getting started
 
 **Searching in the Grafana plugin catalog is not supported due to the following limitations:**

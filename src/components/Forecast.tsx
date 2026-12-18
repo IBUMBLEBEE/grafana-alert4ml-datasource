@@ -1,12 +1,16 @@
 import React, { ChangeEvent, useState, useEffect, useCallback } from 'react';
-import { ForecastParams, DEFAULT_FORECAST_PARAMS } from '../types';
-import { Stack, InlineField, Input, InlineSwitch, TextArea, Button, Collapse } from '@grafana/ui';
+import { normalizeForecastParams } from './queryDefaults';
+import { ForecastIntervalMode, ForecastParams, DEFAULT_FORECAST_PARAMS } from '../types';
+import { Combobox, Stack, InlineField, Input, InlineSwitch, TextArea, Button, Collapse } from '@grafana/ui';
 
 // Keys managed by dedicated UI controls (not in the JSON editor)
 const DEDICATED_KEYS: Array<keyof ForecastParams> = [
   'periods',
   'stdDevMultiplier',
   'allowNegativeBounds',
+  'calibrateIntervals',
+  'intervalMode',
+  'detectPatterns',
   'uuid',
   'modelName',
 ];
@@ -22,12 +26,22 @@ function getAdvancedParams(params: ForecastParams): Record<string, unknown> {
   return result;
 }
 
+const INTERVAL_MODES: Array<{ value: ForecastIntervalMode; label: string }> = [
+  { value: 'standard', label: 'Standard deviation' },
+  { value: 'calibrated', label: 'Calibrate intervals' },
+  { value: 'dynamic', label: 'Dynamic 2–3σ (experimental)' },
+  { value: 'adaptive', label: 'Adaptive counts (experimental)' },
+  { value: 'holdout', label: 'Holdout σ (experimental)' },
+];
+
 interface ForecastProps {
   params: ForecastParams;
   onParamsChange: (params: ForecastParams) => void;
 }
 
-export const Forecast: React.FC<ForecastProps> = ({ params, onParamsChange }) => {
+export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChange }) => {
+  const params = normalizeForecastParams(saved);
+  const mode = params.intervalMode ?? (params.calibrateIntervals ? 'calibrated' : 'standard');
   const [jsonText, setJsonText] = useState(() => JSON.stringify(getAdvancedParams(params), null, 2));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
@@ -44,18 +58,17 @@ export const Forecast: React.FC<ForecastProps> = ({ params, onParamsChange }) =>
       setJsonText(text);
       try {
         const parsed = JSON.parse(text);
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+          setJsonError('Expected a JSON object');
+          return;
+        }
+        const advanced = normalizeForecastParams(parsed);
+        if (advanced.nLags !== undefined && (!Number.isSafeInteger(advanced.nLags) || advanced.nLags < 0)) {
+          setJsonError('nLags must be a non-negative integer');
+          return;
+        }
         setJsonError(null);
-        // Merge parsed advanced params back into the full params, keeping dedicated fields
-        const merged: ForecastParams = { ...params };
-        for (const key of DEDICATED_KEYS) {
-          (merged as any)[key] = params[key];
-        }
-        for (const [key, value] of Object.entries(parsed)) {
-          if (!DEDICATED_KEYS.includes(key as keyof ForecastParams)) {
-            (merged as any)[key] = value;
-          }
-        }
-        onParamsChange(merged);
+        onParamsChange({ ...params, ...getAdvancedParams(advanced) });
       } catch {
         setJsonError('Invalid JSON');
       }
@@ -67,11 +80,7 @@ export const Forecast: React.FC<ForecastProps> = ({ params, onParamsChange }) =>
     const defaults = getAdvancedParams(DEFAULT_FORECAST_PARAMS);
     setJsonText(JSON.stringify(defaults, null, 2));
     setJsonError(null);
-    const merged: ForecastParams = { ...params };
-    for (const [key, value] of Object.entries(defaults)) {
-      (merged as any)[key] = value;
-    }
-    onParamsChange(merged);
+    onParamsChange({ ...params, ...defaults });
   }, [params, onParamsChange]);
 
   return (
@@ -84,20 +93,69 @@ export const Forecast: React.FC<ForecastProps> = ({ params, onParamsChange }) =>
           }
         />
       </InlineField>
-      <InlineField label="Std Dev Multiplier">
-        <Input
-          value={params.stdDevMultiplier}
-          onChange={(event: ChangeEvent<HTMLInputElement>) =>
-            onParamsChange({ ...params, stdDevMultiplier: parseFloat(event.target.value) })
+      <InlineField
+        label="Prediction interval"
+        tooltip="Adaptive counts can use the previous observation during short histories. Other modes keep the point forecast."
+      >
+        <Combobox<ForecastIntervalMode>
+          options={INTERVAL_MODES}
+          value={mode}
+          width={36}
+          onChange={({ value }) =>
+            onParamsChange({ ...params, intervalMode: value, calibrateIntervals: value === 'calibrated' })
           }
         />
       </InlineField>
-      <InlineField label="Allow Negative Bounds">
-        <InlineSwitch
-          value={params.allowNegativeBounds}
-          onChange={(e) => e && onParamsChange({ ...params, allowNegativeBounds: e.currentTarget.checked })}
-        />
-      </InlineField>
+      {mode === 'adaptive' && (
+        <>
+          <div>
+            For non-negative counts. Fits separate lower and upper limits. Short histories may use the previous value or
+            return null. Sparse counts use dynamic bounds.
+          </div>
+          <InlineField
+            label="Detect shifts and freezes"
+            tooltip="Dense traffic only. Sustained changes and repeated counts can trigger inside the interval. Set Detect Interval to match the upstream samples."
+          >
+            <InlineSwitch
+              aria-label="Detect shifts and freezes"
+              value={params.detectPatterns ?? true}
+              onChange={(e) => onParamsChange({ ...params, detectPatterns: e.currentTarget.checked })}
+            />
+          </InlineField>
+        </>
+      )}
+      {mode === 'dynamic' && (
+        <div>
+          For non-negative counts. Half-width is 30% of the forecast, bounded by 2σ and 3σ. The lower bound is at least
+          zero.
+        </div>
+      )}
+      {(mode === 'holdout' || mode === 'calibrated') && (
+        <div>
+          {mode === 'holdout'
+            ? 'Use the standard deviation of historical holdout errors.'
+            : 'Widen the training interval with historical error percentiles.'}{' '}
+          A second fit needs at least 100 training points and 100 holdout errors. Signals are null during warm-up.
+        </div>
+      )}
+      {mode !== 'dynamic' && mode !== 'adaptive' && (
+        <>
+          <InlineField label="Std Dev Multiplier">
+            <Input
+              value={params.stdDevMultiplier}
+              onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                onParamsChange({ ...params, stdDevMultiplier: parseFloat(event.target.value) })
+              }
+            />
+          </InlineField>
+          <InlineField label="Allow Negative Bounds">
+            <InlineSwitch
+              value={params.allowNegativeBounds}
+              onChange={(e) => e && onParamsChange({ ...params, allowNegativeBounds: e.currentTarget.checked })}
+            />
+          </InlineField>
+        </>
+      )}
       <Collapse
         label="Advanced Parameters (JSON)"
         isOpen={isAdvancedOpen}
