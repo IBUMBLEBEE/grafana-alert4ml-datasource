@@ -21,10 +21,12 @@ pub struct ForecastHyperParams {
     pub budget: f32,
     pub num_threads: usize,
     pub n_lags: usize,
+    pub auto_lags: bool,
     pub std_dev_multiplier: f64,
     pub allow_negative_bounds: bool,
     pub interval_mode: IntervalMode,
-    pub detect_patterns: bool,
+    pub detect_shifts: bool,
+    pub detect_freezes: bool,
     pub max_bin: u16,
     pub iteration_limit: Option<i64>,
     pub timeout: Option<i64>,
@@ -44,10 +46,12 @@ impl Default for ForecastHyperParams {
                 .map(|n| n.get())
                 .unwrap_or(1),
             n_lags: 5,
+            auto_lags: false,
             std_dev_multiplier: 2.0,
             allow_negative_bounds: false,
             interval_mode: IntervalMode::Standard,
-            detect_patterns: true,
+            detect_shifts: true,
+            detect_freezes: true,
             max_bin: 255,
             iteration_limit: None,
             timeout: None,
@@ -77,6 +81,8 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
         num_threads: Option<usize>,
         #[serde(rename = "nLags", default)]
         n_lags: Option<usize>,
+        #[serde(rename = "autoLags", default)]
+        auto_lags: Option<bool>,
         // Old editors saved lowercase nlags. Both spellings may coexist.
         #[serde(default)]
         nlags: Option<usize>,
@@ -84,6 +90,10 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
         interval_mode: Option<IntervalMode>,
         #[serde(rename = "detectPatterns", default)]
         detect_patterns: Option<bool>,
+        #[serde(rename = "detectShifts", default)]
+        detect_shifts: Option<bool>,
+        #[serde(rename = "detectFreezes", default)]
+        detect_freezes: Option<bool>,
         #[serde(rename = "stdDevMultiplier", default)]
         std_dev_multiplier: Option<f64>,
         #[serde(rename = "allowNegativeBounds", default)]
@@ -126,6 +136,9 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     if let Some(v) = raw.n_lags.or(raw.nlags) {
         p.n_lags = v;
     }
+    if let Some(v) = raw.auto_lags {
+        p.auto_lags = v;
+    }
     if let Some(v) = raw.std_dev_multiplier {
         p.std_dev_multiplier = v;
     }
@@ -135,7 +148,10 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     if let Some(v) = raw.max_bin {
         p.max_bin = v;
     }
-    p.detect_patterns = raw.detect_patterns.unwrap_or(true);
+    // Saved dashboards used one switch. Explicit per-pattern settings take precedence.
+    let legacy = raw.detect_patterns.unwrap_or(true);
+    p.detect_shifts = raw.detect_shifts.unwrap_or(legacy);
+    p.detect_freezes = raw.detect_freezes.unwrap_or(legacy);
     p.interval_mode = raw.interval_mode.unwrap_or(if raw.calibrate_intervals {
         IntervalMode::Calibrated
     } else {
@@ -226,6 +242,7 @@ impl Detector for ForecastEngine {
             budget: Some(fp.budget),
             num_threads: Some(fp.num_threads),
             n_lags: Some(fp.n_lags),
+            auto_lags: fp.auto_lags,
             std_dev_multiplier: Some(fp.std_dev_multiplier),
             allow_negative_bounds: if fp.allow_negative_bounds {
                 Some(true)
@@ -245,9 +262,14 @@ impl Detector for ForecastEngine {
             req.history,
             &options,
             req.storage,
-            fp.interval_mode,
-            fp.detect_patterns,
-            Some(req.interval_ms),
+            crate::Policy {
+                mode: fp.interval_mode,
+                patterns: crate::adaptive::PatternOptions {
+                    shifts: fp.detect_shifts,
+                    freezes: fp.detect_freezes,
+                },
+                step_ms: Some(req.interval_ms),
+            },
         )?;
         Ok(DetectOutput {
             result,
@@ -273,8 +295,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_switch_defaults_each_independent_setting() {
+        use serde_json::json;
+        for (params, shifts, freezes) in [
+            (json!({}), true, true),
+            (json!({"detectPatterns": false}), false, false),
+            (
+                json!({"detectPatterns": false, "detectFreezes": true}),
+                false,
+                true,
+            ),
+            (
+                json!({"detectShifts": true, "detectFreezes": false}),
+                true,
+                false,
+            ),
+        ] {
+            let p = parse_forecast_hyper_params(&params).unwrap();
+            assert_eq!((p.detect_shifts, p.detect_freezes), (shifts, freezes));
+        }
+    }
+
+    #[test]
     fn calibration_is_opt_in() {
         let saved = parse_forecast_hyper_params(&serde_json::json!({})).unwrap();
+        assert!(!saved.auto_lags);
+        assert!(
+            parse_forecast_hyper_params(&serde_json::json!({"autoLags":true}))
+                .unwrap()
+                .auto_lags
+        );
         assert_eq!(saved.interval_mode, IntervalMode::Standard);
         let enabled =
             parse_forecast_hyper_params(&serde_json::json!({"calibrateIntervals":true})).unwrap();

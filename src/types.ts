@@ -182,7 +182,10 @@ export type ForecastIntervalMode = 'standard' | 'calibrated' | 'dynamic' | 'hold
 
 export interface ForecastParams {
   intervalMode?: ForecastIntervalMode;
+  /** Fallback for queries saved before the two controls were split. */
   detectPatterns?: boolean;
+  detectShifts?: boolean;
+  detectFreezes?: boolean;
   modelName?: string;
   periods?: string;
   uuid?: string;
@@ -193,6 +196,7 @@ export interface ForecastParams {
   budget?: number;
   numThreads?: number;
   nLags?: number;
+  autoLags?: boolean;
   /** Older saved dashboards. Prefer nLags when both are present. */
   nlags?: number;
   maxBin?: number;
@@ -212,6 +216,7 @@ export const DEFAULT_FORECAST_PARAMS: ForecastParams = {
   budget: 1.0,
   numThreads: 1,
   nLags: 5,
+  autoLags: true,
   maxBin: 255,
   iterationLimit: null,
   timeout: null,

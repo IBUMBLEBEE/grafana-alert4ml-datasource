@@ -12,10 +12,13 @@ interface DetectorMetadata {
   firstValidMs?: number | null;
   forecast?: {
     nLags?: number;
+    lagReference?: string;
     intervalMode?: string;
     intervalSigma?: number;
     adaptivePath?: string;
     patternsEnabled?: boolean;
+    shiftsEnabled?: boolean;
+    freezesEnabled?: boolean;
     latestPattern?: string;
     historyPoints: number;
     usableHistory: number;
@@ -44,10 +47,12 @@ export function DetectorStatus({ series, refId, detector }: { series?: DataFrame
     if (forecast) {
       parts.push(
         forecast.nLags != null && `${forecast.nLags} lag features`,
+        forecast.lagReference,
         forecast.intervalMode && `${forecast.intervalMode} interval`,
         forecast.intervalSigma != null && `σ ${forecast.intervalSigma.toPrecision(4)}`,
         forecast.adaptivePath,
-        forecast.patternsEnabled && 'shift and freeze detection on',
+        (forecast.shiftsEnabled ?? forecast.patternsEnabled) && 'shift detection on',
+        (forecast.freezesEnabled ?? forecast.patternsEnabled) && 'freeze detection on',
         forecast.latestPattern && `latest point · ${forecast.latestPattern}`,
         `${forecast.usableHistory}/${forecast.historyPoints} usable history points`,
         ...forecast.periodPairs.map(([lag, pairs]) => `lag ${lag} · ${pairs} training pairs`),

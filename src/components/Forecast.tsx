@@ -6,11 +6,14 @@ import { Combobox, Stack, InlineField, Input, InlineSwitch, TextArea, Button, Co
 // Keys managed by dedicated UI controls (not in the JSON editor)
 const DEDICATED_KEYS: Array<keyof ForecastParams> = [
   'periods',
+  'autoLags',
   'stdDevMultiplier',
   'allowNegativeBounds',
   'calibrateIntervals',
   'intervalMode',
   'detectPatterns',
+  'detectShifts',
+  'detectFreezes',
   'uuid',
   'modelName',
 ];
@@ -87,15 +90,25 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
     <Stack direction="column" gap={1}>
       <InlineField label="Periods">
         <Input
-          value={params.periods}
+          value={params.periods ?? DEFAULT_FORECAST_PARAMS.periods}
           onChange={(event: ChangeEvent<HTMLInputElement>) =>
             onParamsChange({ ...params, periods: event.target.value })
           }
         />
       </InlineField>
       <InlineField
+        label="Automatic lag selection"
+        tooltip="Keep the configured lag features. Use timestamps to handle gaps and learn a recent level or repeating cycle from history when it improves on the previous value."
+      >
+        <InlineSwitch
+          aria-label="Automatic lag selection"
+          value={params.autoLags ?? false}
+          onChange={(e) => onParamsChange({ ...params, autoLags: e.currentTarget.checked })}
+        />
+      </InlineField>
+      <InlineField
         label="Prediction interval"
-        tooltip="Adaptive counts can use the previous observation during short histories. Other modes keep the point forecast."
+        tooltip="Adaptive counts can use the previous observation during short histories."
       >
         <Combobox<ForecastIntervalMode>
           options={INTERVAL_MODES}
@@ -109,17 +122,28 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
       {mode === 'adaptive' && (
         <>
           <div>
-            For non-negative counts. Fits separate lower and upper limits. Short histories may use the previous value or
-            return null. Sparse counts use dynamic bounds.
+            For non-negative values. Dense counts use separate limits and may use the previous value or return null
+            during warmup. Small positive fractional values use robust bounds. Sparse counts use dynamic bounds. Match
+            Detect Interval to the upstream samples.
           </div>
           <InlineField
-            label="Detect shifts and freezes"
-            tooltip="Dense traffic only. Sustained changes and repeated counts can trigger inside the interval. Set Detect Interval to match the upstream samples."
+            label="Detect sustained shifts"
+            tooltip="Check repeated prediction errors and sustained changes from a stable historical level."
           >
             <InlineSwitch
-              aria-label="Detect shifts and freezes"
-              value={params.detectPatterns ?? true}
-              onChange={(e) => onParamsChange({ ...params, detectPatterns: e.currentTarget.checked })}
+              aria-label="Detect sustained shifts"
+              value={params.detectShifts ?? params.detectPatterns ?? true}
+              onChange={(e) => onParamsChange({ ...params, detectShifts: e.currentTarget.checked })}
+            />
+          </InlineField>
+          <InlineField
+            label="Detect freezes"
+            tooltip="Dense counts only. Four identical counts after a variable period can trigger inside the interval."
+          >
+            <InlineSwitch
+              aria-label="Detect freezes"
+              value={params.detectFreezes ?? params.detectPatterns ?? true}
+              onChange={(e) => onParamsChange({ ...params, detectFreezes: e.currentTarget.checked })}
             />
           </InlineField>
         </>
@@ -142,7 +166,7 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
         <>
           <InlineField label="Std Dev Multiplier">
             <Input
-              value={params.stdDevMultiplier}
+              value={params.stdDevMultiplier ?? DEFAULT_FORECAST_PARAMS.stdDevMultiplier}
               onChange={(event: ChangeEvent<HTMLInputElement>) =>
                 onParamsChange({ ...params, stdDevMultiplier: parseFloat(event.target.value) })
               }

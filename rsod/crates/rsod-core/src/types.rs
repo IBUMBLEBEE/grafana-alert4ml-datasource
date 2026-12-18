@@ -89,6 +89,8 @@ pub struct ForecastDiagnostics {
     #[serde(default)]
     pub n_lags: usize,
     #[serde(default)]
+    pub lag_reference: Option<String>,
+    #[serde(default)]
     pub interval_mode: String,
     #[serde(default)]
     pub interval_sigma: Option<f64>,
@@ -96,6 +98,10 @@ pub struct ForecastDiagnostics {
     pub adaptive_path: Option<String>,
     #[serde(default)]
     pub patterns_enabled: bool,
+    #[serde(default)]
+    pub shifts_enabled: bool,
+    #[serde(default)]
+    pub freezes_enabled: bool,
     #[serde(default)]
     pub latest_pattern: Option<String>,
     pub history_points: usize,

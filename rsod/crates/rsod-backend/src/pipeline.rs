@@ -695,6 +695,8 @@ fn model_uuid_for_query(
             for key in [
                 "intervalMode",
                 "detectPatterns",
+                "detectShifts",
+                "detectFreezes",
                 "stdDevMultiplier",
                 "allowNegativeBounds",
                 "calibrateIntervals",
@@ -807,6 +809,12 @@ mod tests {
             original,
             id(
                 serde_json::json!({"nLags":12,"calibrateIntervals":true,"allowNegativeBounds":true})
+            )
+        );
+        assert_eq!(
+            original,
+            id(
+                serde_json::json!({"nLags":12,"detectFreezes":false,"detectShifts":true,"detectPatterns":false})
             )
         );
         assert_ne!(original, id(serde_json::json!({"nLags":5})));
@@ -1059,6 +1067,7 @@ mod tests {
             budget: Some(1.0),
             num_threads: Some(1),
             n_lags: Some(5),
+            auto_lags: false,
             std_dev_multiplier: Some(2.0),
             allow_negative_bounds: Some(false),
             max_bin: Some(255),

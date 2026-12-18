@@ -14,7 +14,7 @@ jest.mock('@grafana/ui', () => ({
     value: string;
     onChange: (option: { value: string }) => void;
   }) => (
-    <select value={value} onChange={(event) => onChange({ value: event.target.value })}>
+    <select value={value} onChange={(event) => onChange(options.find((o) => String(o.value) === event.target.value)!)}>
       {options.map((o) => (
         <option key={o.value} value={o.value}>
           {o.label}
@@ -96,10 +96,10 @@ it('accepts both lag spellings in advanced JSON and rejects invalid lags', () =>
   expect(screen.getByText(/non-negative integer/)).toBeTruthy();
 });
 
-it('enables patterns only in adaptive counts and preserves the choice when switching modes', () => {
+it('enables patterns in adaptive counts and preserves the choice when switching modes', () => {
   const changed = jest.fn();
   const { rerender } = render(<Forecast params={DEFAULT_FORECAST_PARAMS} onParamsChange={changed} />);
-  const label = 'Detect shifts and freezes';
+  const label = 'Detect sustained shifts';
   expect(screen.queryByLabelText(label)).toBeNull();
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'adaptive' } });
   const adaptive = changed.mock.calls[0][0];
@@ -109,8 +109,39 @@ it('enables patterns only in adaptive counts and preserves the choice when switc
   expect(toggle.checked).toBe(true);
   fireEvent.click(toggle);
   const off = changed.mock.calls[1][0];
-  expect(off.detectPatterns).toBe(false);
+  expect(off.detectShifts).toBe(false);
   rerender(<Forecast params={off} onParamsChange={changed} />);
+  expect((screen.getByLabelText('Detect freezes') as HTMLInputElement).checked).toBe(true);
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'standard' } });
-  expect(changed.mock.calls[2][0]).toMatchObject({ detectPatterns: false, intervalMode: 'standard' });
+  expect(changed.mock.calls[2][0]).toMatchObject({ detectShifts: false, intervalMode: 'standard' });
+});
+
+it('preserves a legacy opt-out until each new control is explicitly enabled', () => {
+  const changed = jest.fn();
+  const { rerender } = render(
+    <Forecast params={{ intervalMode: 'adaptive', detectPatterns: false }} onParamsChange={changed} />
+  );
+  const shifts = screen.getByLabelText('Detect sustained shifts') as HTMLInputElement;
+  const freezes = screen.getByLabelText('Detect freezes') as HTMLInputElement;
+  expect(shifts.checked || freezes.checked).toBe(false);
+  fireEvent.click(freezes);
+  rerender(<Forecast params={changed.mock.calls[0][0]} onParamsChange={changed} />);
+  expect(freezes.checked).toBe(true);
+  expect(shifts.checked).toBe(false);
+});
+
+it('enables automatic selection for new queries and preserves saved manual lag settings', () => {
+  const changed = jest.fn();
+  const { rerender } = render(<Forecast params={DEFAULT_FORECAST_PARAMS} onParamsChange={changed} />);
+  const selection = screen.getByLabelText('Automatic lag selection') as HTMLInputElement;
+  expect(selection.checked).toBe(true);
+  rerender(<Forecast params={{ nlags: 7 }} onParamsChange={changed} />);
+  expect(selection.checked).toBe(false);
+  fireEvent.click(selection);
+  expect(changed).toHaveBeenCalledWith({ nLags: 7, autoLags: true });
+  rerender(<Forecast params={changed.mock.calls[0][0]} onParamsChange={changed} />);
+  fireEvent.change(screen.getByDisplayValue(/nLags/), {
+    target: { value: '{"autoLags":false,"nLags":4}' },
+  });
+  expect(changed.mock.calls[1][0]).toEqual({ nLags: 4, autoLags: true });
 });
