@@ -7,6 +7,7 @@
 //!   http://mock-metrics:9108/api/series?scenario=weekly&from=${__from}&to=${__to}&step=60000
 
 mod http;
+mod replay;
 mod scenario;
 mod series;
 
@@ -63,7 +64,12 @@ async fn main() {
         "alert4ml mock-metrics listening on http://{}:{} scenarios={}",
         args.host,
         args.port,
-        scenario::SCENARIOS.join(",")
+        scenario::SCENARIOS
+            .iter()
+            .copied()
+            .chain(replay::DATASETS.iter().map(|d| d.name))
+            .collect::<Vec<_>>()
+            .join(",")
     );
 
     if let Err(e) = axum::serve(listener, http::app())

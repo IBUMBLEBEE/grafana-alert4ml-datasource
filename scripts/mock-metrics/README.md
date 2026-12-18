@@ -1,5 +1,7 @@
 # Mock metrics API (scheme 2) + Grafana Infinity
 
+[HTTP log replay and Grafana integration tests](REPLAY.md) support Zanbil Nginx, World Cup 1998 and Elastic Apache.
+
 Synthetic, deterministic time series for Alert4ML panel testing. Values are a
 pure function of `(scenario, timestamp)` — no random state — so History windows
 and restarts stay reproducible.
@@ -30,7 +32,7 @@ Unit tests:
 cargo test --manifest-path scripts/mock-metrics/Cargo.toml
 ```
 
-## Scenarios
+## Synthetic scenarios
 
 | `scenario` | Use with | Shape |
 |------------|----------|--------|
@@ -65,8 +67,8 @@ cargo test --manifest-path scripts/mock-metrics/Cargo.toml
 | URL | `http://mock-metrics:9108/api/series` |
 | Method | `GET` |
 | Query params | `scenario` = `weekly` |
-| | `from` = `${__from}` |
-| | `to` = `${__to}` |
+| | `from` = `${__timeFrom}` |
+| | `to` = `${__timeTo}` |
 | | `step` = `60000` |
 | | `format` = `array` ← **important** (bare `[{time,value},…]`) |
 | Rows / root | *(leave empty when `format=array`)* |
@@ -84,6 +86,8 @@ For Dynamics Weekly set **History TimeRange** to at least **Last 1 week**.
 ## API
 
 ### `GET /api/series`
+
+These defaults describe synthetic data. For log replay, see [metrics and step sizes](REPLAY.md).
 
 | Param | Default | Notes |
 |-------|---------|--------|
