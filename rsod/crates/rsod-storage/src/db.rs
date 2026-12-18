@@ -68,8 +68,10 @@ impl Database {
                     ).optional().classify(ErrorKind::Storage, "read trial model");
                     }
                     Operation::Save(bytes) => {
-                        // Trial artifacts are disposable. Reclaim the oldest snapshots
-                        // in batches when SQLite reaches its page limit.
+                        // A fixed 64-row purge could drop every model, including a
+                        // concurrent panel's just-saved fit. Start with the oldest
+                        // row, growing the batch only if the write still won't fit.
+                        let mut batch = 1;
                         loop {
                             let write = db.execute(
                                 "INSERT OR REPLACE INTO models (uuid, artifacts) VALUES (?1, ?2)",
@@ -79,9 +81,10 @@ impl Database {
                                 && bytes.len() < 8 * 1024 * 1024
                                 && db.execute(
                                     "DELETE FROM models WHERE rowid IN (
-                                        SELECT rowid FROM models WHERE uuid != ?1 ORDER BY rowid LIMIT 64
-                                    )", [key],
+                                        SELECT rowid FROM models WHERE uuid != ?1 ORDER BY rowid LIMIT ?2
+                                    )", (key, batch),
                                 ).classify(ErrorKind::Storage, "evict trial snapshots")? > 0 {
+                                batch = (batch * 2).min(64);
                                 continue;
                             }
                             write.classify(ErrorKind::Storage, "write trial model")?;

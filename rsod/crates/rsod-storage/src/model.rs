@@ -207,6 +207,28 @@ mod tests {
     }
 
     #[test]
+    fn trial_pressure_preserves_both_recent_forecast_pairs() {
+        let db = Storage::new("rotating-panels".into(), None);
+        // Two panels write their calibration and full models interleaved.
+        // Fill the 8 MiB store repeatedly with realistic snapshot sizes.
+        for round in 0..6 {
+            for (kind, size) in [("calibration", 598_739), ("full", 630_261)] {
+                for lane in 0..2 {
+                    let key = format!("{round}-{lane}-{kind}");
+                    db.save_owned(&key, vec![round; size]).unwrap();
+                }
+            }
+            for lane in 0..2 {
+                for kind in ["calibration", "full"] {
+                    let key = format!("{round}-{lane}-{kind}");
+                    assert!(db.exists(&key).unwrap(), "evicted fresh snapshot {key}");
+                }
+            }
+        }
+        assert!(!db.exists("0-0-full").unwrap());
+    }
+
+    #[test]
     fn saturated_queue_fails_without_waiting_for_a_connection() {
         let db = Storage::new("test".into(), None);
         let (tx, _rx) = mpsc::sync_channel(0);
