@@ -96,17 +96,32 @@ pub fn cache_lookup(result: &'static str) {
     CACHE.with_label_values(&[result]).inc();
 }
 
-pub fn readiness(state: &rsod_core::DetectionReadiness) {
+static DETECTOR_READINESS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "alert4ml_detector_series_total",
+            "Series evaluations by detector and latest model readiness.",
+        ),
+        &["algorithm", "state"],
+    )
+    .unwrap()
+});
+
+pub fn readiness(algorithm: &'static str, state: &rsod_core::DetectionReadiness) {
     use rsod_core::DetectionReadiness::*;
-    READINESS
-        .with_label_values(&[match state {
-            Ready => "ready",
-            WarmingUp => "warming_up",
-            Preliminary => "preliminary",
-            PartialReady => "partial_ready",
-            Unavailable => "unavailable",
-        }])
+    let state = match state {
+        Ready => "ready",
+        WarmingUp => "warming_up",
+        Preliminary => "preliminary",
+        PartialReady => "partial_ready",
+        Unavailable => "unavailable",
+    };
+    DETECTOR_READINESS
+        .with_label_values(&[algorithm, state])
         .inc();
+    if algorithm == "kmeans" {
+        READINESS.with_label_values(&[state]).inc();
+    }
 }
 
 pub fn encode() -> prometheus::Result<Vec<u8>> {
@@ -135,7 +150,7 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
         "Estimated bytes reserved for HTTP buffers and in-flight query inputs.",
     )?;
     memory.set(crate::query_memory::used() as i64);
-    let collectors: [&dyn Collector; 13] = [
+    let collectors: [&dyn Collector; 14] = [
         &*WINDOW_HITS,
         &*QUERY,
         &*UPSTREAM,
@@ -147,6 +162,7 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
         &*UPSTREAM_ERRORS,
         &*CACHE,
         &*READINESS,
+        &*DETECTOR_READINESS,
         &bytes,
         &usage,
     ];
@@ -168,11 +184,15 @@ mod tests {
         let before = QUERY.get_sample_count();
         QUERY.observe(0.023);
         cache_lookup("partial");
-        readiness(&rsod_core::DetectionReadiness::WarmingUp);
+        readiness("kmeans", &rsod_core::DetectionReadiness::WarmingUp);
+        readiness("dynamics", &rsod_core::DetectionReadiness::PartialReady);
         for _ in 0..2 {
             let text = String::from_utf8(encode().unwrap()).unwrap();
             assert!(text.contains("# TYPE alert4ml_query_duration_seconds histogram"));
             assert!(text.contains("alert4ml_history_cache_bytes "));
+            assert!(text.contains(
+                r#"alert4ml_detector_series_total{algorithm="dynamics",state="partial_ready"}"#
+            ));
             assert!(text.contains("alert4ml_query_memory_bytes "));
             assert!(text.contains("alert4ml_query_memory_busy_total "));
             assert!(text.contains("alert4ml_models_total{algorithm=\"forecast\",event=\"reused\"}"));

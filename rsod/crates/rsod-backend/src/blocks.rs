@@ -121,7 +121,31 @@ impl Parts {
                 empty.labels = field.labels.clone();
                 short.add_field(empty);
             }
-            concat_frames(&left, &right)
+            let mut merged = concat_frames(&left, &right)?;
+            // Keep the most recent model state, but count decisions across every block.
+            if let (Some(early), Some(late)) = (
+                left.meta
+                    .as_ref()
+                    .and_then(|m| m.custom.as_ref())
+                    .and_then(|m| m.get("alert4ml")),
+                right
+                    .meta
+                    .as_mut()
+                    .and_then(|m| m.custom.as_mut())
+                    .and_then(|m| m.get_mut("alert4ml")),
+            ) {
+                for key in ["points", "validPoints"] {
+                    late[key] = serde_json::json!(
+                        early[key].as_u64().unwrap_or_default()
+                            + late[key].as_u64().unwrap_or_default()
+                    );
+                }
+                if !early["firstValidMs"].is_null() {
+                    late["firstValidMs"] = early["firstValidMs"].clone();
+                }
+                merged.meta = right.meta;
+            }
+            Ok(merged)
         }
         self.frames
             .into_iter()
@@ -170,6 +194,35 @@ mod tests {
         );
         assert_eq!(block_end(&plan, 0, 1, 60, true).unwrap(), 9999 * 60000);
         assert!(block_end(&plan, 0, 100, 6000, false).is_err());
+    }
+
+    #[test]
+    fn merged_readiness_keeps_latest_state_and_counts_raw_points() {
+        let mut parts = Parts::default();
+        for i in 0..3 {
+            let mut frame = Frame::new("series")
+                .with_field(vec![i as i64].into_field("Time"))
+                .with_field(vec![5.].into_field("Value"));
+            let state = serde_json::json!({
+                "points": 10, "validPoints": i, "firstValidMs": (i > 0).then_some(i * 1000),
+                "activeModels": i,
+            });
+            frame
+                .meta
+                .get_or_insert_with(Default::default)
+                .custom
+                .get_or_insert_with(Default::default)
+                .insert("alert4ml".into(), state);
+            parts.push("series".into(), frame).unwrap();
+        }
+        let frame = parts.finish().unwrap().pop().unwrap();
+        let status = &frame.meta.unwrap().custom.unwrap()["alert4ml"];
+        assert_eq!(
+            status,
+            &serde_json::json!({
+                "points":30, "validPoints":3, "firstValidMs":1000, "activeModels":2
+            })
+        );
     }
 
     #[test]

@@ -40,7 +40,7 @@ jest.mock('@grafana/ui', () => ({
   Input: 'input',
 }));
 
-function mount(saved: Alert4MLQuery) {
+function mount(saved: Alert4MLQuery, data?: EditorProps['data']) {
   const onRunQuery = jest.fn();
   const changed = jest.fn();
   function Panel() {
@@ -48,6 +48,7 @@ function mount(saved: Alert4MLQuery) {
     const props: EditorProps = {
       datasource: {} as EditorProps['datasource'],
       query,
+      data,
       app: CoreApp.Dashboard,
       onRunQuery,
       onChange: (next: Alert4MLQuery) => {
@@ -145,4 +146,31 @@ it('keeps scrape overrides independent from the detector step and supports retur
   expect(last()).toMatchObject({ scrapeIntervalMs: 15000, detectIntervalMs: 60000 });
   fireEvent.change(field, { target: { value: '0' } });
   expect(last().scrapeIntervalMs).toBeUndefined();
+});
+
+it('shows model readiness and the first valid raw point for this query only', () => {
+  const frame = (refId: string) => ({
+    refId,
+    name: refId,
+    meta: {
+      custom: {
+        alert4ml: {
+          algorithm: 'kmeans',
+          readiness: 'partial_ready',
+          activeModels: 12,
+          requiredModels: 18,
+          points: 12,
+          validPoints: 6,
+          firstValidMs: 300000,
+        },
+      },
+    },
+  });
+  mount({ ...DEFAULT_ALERT4ML_QUERY, refId: 'A' }, {
+    series: [frame('A'), frame('B')],
+  } as unknown as EditorProps['data']);
+  const status = screen.getByRole('status').textContent;
+  expect(status).toContain('partial ready · 12/18 models · 6/12 valid points');
+  expect(status).toContain('1970-01-01T00:05:00.000Z');
+  expect(status).not.toContain('more series');
 });

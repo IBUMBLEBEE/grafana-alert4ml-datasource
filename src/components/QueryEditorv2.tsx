@@ -6,6 +6,7 @@ import debounce from 'lodash/debounce';
 import { DataSource } from '../datasource';
 import { Alert4MLDataSourceOptions, Alert4MLQuery } from '../types';
 import { BaseQueryEditor } from './BaseQueryEditor';
+import { DetectorStatus } from './DetectorStatus';
 import { DetectionSettings } from './DetectionSettings';
 import { OutputSettings } from './OutputSettings';
 import { normalizeQuery } from './queryDefaults';
@@ -61,6 +62,7 @@ export function QueryEditorv2({ query: saved, onChange, onRunQuery, data, querie
       >
         <legend style={{ fontSize: 14, fontWeight: 500, padding: '0 6px', width: 'auto' }}>Alert4ML Detection</legend>
         <Stack direction="column" gap={1}>
+          <DetectorStatus series={data?.series} refId={query.refId} detector={query.detectType} />
           <DetectionSettings query={query} update={update} />
           <OutputSettings query={query} queries={queries} app={app} update={update} />
         </Stack>

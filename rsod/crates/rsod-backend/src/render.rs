@@ -17,6 +17,19 @@ use serde_json::{json, Value};
 use crate::contract::{constant, RenderMode};
 use rsod_core::{DetectionMethod, DetectionResult, BASELINE_VALUE_COL, PRED_COL, VALUE_COL};
 
+/// Count raw decisions before display aggregation. Model status refers to the last anchor.
+pub fn readiness_metadata(algorithm: &str, det: &DetectionResult) -> Option<Value> {
+    let info = det.diagnostics.as_ref()?;
+    let valid = det.validity.as_deref()?;
+    Some(json!({
+        "algorithm":algorithm,"readiness":info.readiness,"reason":info.reason,
+        "activeModels":info.active_models,"requiredModels":info.required_models,
+        "forecast":info.forecast,
+        "points":valid.len(),"validPoints":valid.iter().filter(|v|**v).count(),
+        "firstValidMs":valid.iter().position(|v|*v).map(|i|det.timestamps[i]),
+    }))
+}
+
 /// Go's `FrameMeta{Type: FrameTypeTimeSeriesWide}` — wide-format time series.
 fn timeseries_wide_meta() -> Metadata {
     let mut meta = Metadata::default();
@@ -63,12 +76,12 @@ pub fn detection_frame(det: &DetectionResult, value_col: &str) -> Frame {
     let lower: Vec<Option<f64>> = det
         .lower_bound
         .as_ref()
-        .map(|b| b.iter().map(|v| Some(*v)).collect())
+        .map(|b| b.iter().map(|v| v.is_finite().then_some(*v)).collect())
         .unwrap_or_else(|| vec![None; n]);
     let upper: Vec<Option<f64>> = det
         .upper_bound
         .as_ref()
-        .map(|b| b.iter().map(|v| Some(*v)).collect())
+        .map(|b| b.iter().map(|v| v.is_finite().then_some(*v)).collect())
         .unwrap_or_else(|| vec![None; n]);
     let anomaly_points: Vec<Option<f64>> = (0..n)
         .map(|idx| {
@@ -77,7 +90,10 @@ pub fn detection_frame(det: &DetectionResult, value_col: &str) -> Frame {
                 .get(idx)
                 .is_some_and(|flag| flag.is_finite() && *flag > 0.0);
             let observed = det.observed_values.get(idx).copied();
-            if is_anomaly && observed.is_some_and(f64::is_finite) {
+            if is_anomaly
+                && det.validity.as_ref().is_none_or(|v| v[idx])
+                && observed.is_some_and(f64::is_finite)
+            {
                 observed
             } else {
                 None
@@ -87,7 +103,13 @@ pub fn detection_frame(det: &DetectionResult, value_col: &str) -> Frame {
 
     Frame::new("")
         .with_field(time_field(det))
-        .with_field(det.values.clone().into_field(value_col))
+        .with_field(
+            det.values
+                .iter()
+                .map(|v| v.is_finite().then_some(*v))
+                .collect::<Vec<_>>()
+                .into_opt_field(value_col),
+        )
         .with_field(lower.into_opt_field(constant::GF_FRAME_RESULT_NAME_LOWER_BOUND))
         .with_field(upper.into_opt_field(constant::GF_FRAME_RESULT_NAME_UPPER_BOUND))
         .with_field(anomaly_points.into_opt_field(constant::GF_FRAME_RESULT_NAME_ANOMALY))
@@ -417,7 +439,10 @@ pub fn render_alert_signal(
             {
                 return None;
             }
-            if flag.is_finite() && *flag > 0.0 {
+            if !flag.is_finite() {
+                return None;
+            }
+            if *flag > 0.0 {
                 Some(1.0)
             } else {
                 Some(0.0)

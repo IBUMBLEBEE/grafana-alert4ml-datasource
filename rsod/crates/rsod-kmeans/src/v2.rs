@@ -40,6 +40,7 @@ pub struct V2Options {
     pub quorum_percent: u8,
     pub partial_ready: bool,
     pub noise_filter: bool,
+    pub sparse_counts: bool,
     pub confirm_points: usize,
     pub window_points: usize,
     pub recovery_points: usize,
@@ -55,6 +56,7 @@ impl Default for V2Options {
             quorum_percent: 75,
             partial_ready: false,
             noise_filter: false,
+            sparse_counts: false,
             confirm_points: 1,
             window_points: 1,
             recovery_points: 1,
@@ -239,6 +241,7 @@ impl Decision {
         options: &V2Options,
         threshold: f64,
         corroborated: bool,
+        sparse_score: Option<f64>,
     ) -> Option<(f64, bool)> {
         if models.is_empty() {
             return None;
@@ -249,7 +252,10 @@ impl Decision {
             self.votes
                 .push((c.score(model, point, options.scoring), c.coverage));
         }
-        let raw = aggregate(&mut self.votes, options);
+        let mut raw = aggregate(&mut self.votes, options);
+        if let Some(score) = sparse_score {
+            raw = raw.max(score);
+        }
         let score = self
             .smooth
             .map_or(raw, |prev| prev + (raw - prev) * options.smoothing);
@@ -376,7 +382,7 @@ mod tests {
         for expected in [false, false, false, true] {
             assert_eq!(
                 decision
-                    .evaluate(&models, &point, &opt, 99., true)
+                    .evaluate(&models, &point, &opt, 99., true, None)
                     .unwrap()
                     .1,
                 expected
@@ -384,7 +390,7 @@ mod tests {
         }
         assert!(
             !Decision::default()
-                .evaluate(&models, &point, &opt, 99., true)
+                .evaluate(&models, &point, &opt, 99., true, None)
                 .unwrap()
                 .1
         );

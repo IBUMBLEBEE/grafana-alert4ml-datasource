@@ -1,5 +1,5 @@
 import React, { ChangeEvent } from 'react';
-import { Combobox, InlineField, InlineSwitch, Input, Stack } from '@grafana/ui';
+import { Button, Combobox, InlineField, InlineSwitch, Input, Stack } from '@grafana/ui';
 
 import { DEFAULT_KMEANS_PARAMS, DEFAULT_KMEANS_V2, KmeansParams, KmeansV2Params } from '../types';
 
@@ -46,6 +46,31 @@ export const Kmeans: React.FC<Props> = ({ params, onParamsChange }) => {
 
   return (
     <Stack direction="column" gap={1}>
+      <Stack wrap="wrap">
+        <Button
+          size="sm"
+          variant="secondary"
+          tooltip="Replace K-means parameters with one 24-hour Balanced model, hourly retraining and no noise filter. Evaluated at a 5-minute interval."
+          onClick={() =>
+            onParamsChange({
+              ...DEFAULT_KMEANS_PARAMS,
+              trainWindowSecs: 86400,
+              retrainEverySecs: 3600,
+              maxModels: 1,
+              minModelsForAlert: 1,
+              minTrainVectors: 20,
+              seed: 42,
+              persistModel: false,
+              v2: { ...DEFAULT_KMEANS_V2, noiseFilter: false },
+            })
+          }
+        >
+          Apply 24h Balanced
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => onParamsChange({ ...DEFAULT_KMEANS_PARAMS })}>
+          Reset K-means defaults
+        </Button>
+      </Stack>
       <InlineField
         label="Anomaly threshold"
         tooltip="Inclusive 0–100 score threshold. Legacy requires every active model to reach it. Changing the threshold does not retrain models."
@@ -163,6 +188,18 @@ export const Kmeans: React.FC<Props> = ({ params, onParamsChange }) => {
                 aria-label="Reduce false positives"
                 value={v2.noiseFilter}
                 onChange={(event) => updateV2({ noiseFilter: event.currentTarget.checked })}
+              />
+            </InlineField>
+          )}
+          {v2.profile === 'balanced' && (
+            <InlineField
+              label="Sparse request counts"
+              tooltip="For nonnegative integer counts with at least 80% zeros in a complete training window of 48 or more points. Scores two consecutive elevated counts against historical pairs before confirmation."
+            >
+              <InlineSwitch
+                aria-label="Sparse request counts"
+                value={v2.sparseCounts}
+                onChange={(event) => updateV2({ sparseCounts: event.currentTarget.checked })}
               />
             </InlineField>
           )}

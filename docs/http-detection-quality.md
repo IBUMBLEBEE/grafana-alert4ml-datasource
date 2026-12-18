@@ -1,0 +1,87 @@
+# 用 HTTP 回放验证检测质量
+
+在仓库根目录运行。需要 Python 3.10 或更高版本、项目指定的 Rust 工具链和后端构建依赖。首次编译可能下载 Cargo 依赖。测试数据已随仓库提供，离线评估无需 Grafana、数据库或账号。
+
+```bash
+python3 scripts/quality/evaluate.py
+```
+
+打开 `artifacts/http-eval/report.md`。比较参数时先看按时间留出的结果，再用下表定位某一类故障。可用 `--output` 指定其他目录，保留旧版本的结果。
+
+| 文件 | 可回答的问题 |
+| --- | --- |
+| `candidates.csv` | 前 2/3 时段选出的配置在最后 1/3 时段能多发现多少事件，告警负担是否增加 |
+| `injections.csv` | 各数据源、指标、配置、场景和时段下，检出、延迟、恢复、原始告警数量和有效覆盖率如何 |
+| `features.csv` | 选参时能看到多少零值、相邻持平值、变异系数和中位绝对偏差，是否存在日或周相关性 |
+| `labeled.csv` | 在有人工标签的数据上，误报次数、精确率、召回率和 F1 如何 |
+| `trials.jsonl` | 指定小时的实际参数、每个点的原始信号和各注入场景信号是什么 |
+
+## 在 Grafana 复现
+
+先构建包含新开关的前后端并更新 mock-metrics。按[回放说明](../scripts/mock-metrics/REPLAY.md)设置本地 Grafana 地址、管理员登录和 Infinity。执行以下命令会在开发实例创建缺少的回放数据源和面板，保留同 UID 的已有对象。只验证查询时去掉 `--install`。
+
+```bash
+python3 scripts/mock-metrics/grafana_replay.py --install --compare artifacts/http-eval
+```
+
+打开 `/d/http-replay-sparse/http`。固定展示 Apache 留出集的第一个小时，即 2015-05-20 01:00 至 02:00 UTC。上排为原始流量，下排从 01:10 起连续 6 个五分钟区间各增加 100 次请求。左列看输入，中列和右列对照开关。脚本会将四条告警信号的每个时间戳和判定与离线结果核对。固定时段用于复现，另外两个 [实时回放面板](../scripts/mock-metrics/REPLAY.md)会随时间刷新。
+
+在已有面板上试用时复制查询，选择 **K-means V2 → Balanced → Sparse request counts**。两个面板分别保存可视化和告警信号时要同步参数。完整定义见 [K-means V2](kmeans-v2.md)。复现右列需使用 5 分钟检测步长，`hyperParams` 如下。对照组仅把 `sparseCounts` 改为 `false`。
+
+```json
+{
+  "trainWindowSecs": 86400,
+  "retrainEverySecs": 3600,
+  "minTrainVectors": 20,
+  "maxTrainVectors": 1440,
+  "maxModels": 1,
+  "minModelsForAlert": 1,
+  "seed": 42,
+  "persistModel": false,
+  "anomalyThreshold": 99,
+  "v2": {
+    "profile": "balanced",
+    "scoring": "percentile",
+    "noiseFilter": false,
+    "sparseCounts": true,
+    "confirmPoints": 2,
+    "windowPoints": 3
+  }
+}
+```
+
+## 怎么判断是否改进
+
+[Rust 评估程序](../rsod/crates/rsod-backend/examples/http_eval.rs)调用实际检测器。HTTP 日志按原始顺序逐小时回放，不循环拼接。每小时只取起点之前的训练历史和 8 个特征上下文点，同一小时的每个场景独立注入。不会把模拟故障写入下一小时的训练集。适用于短时检测和恢复测试，不能评估长时间故障被模型学入基线的影响。
+
+- Zanbil 和世界杯请求量分别注入归零、下降 80%、变为三倍、单点三倍尖峰、逐步下降至一半、上移 40% 和持平。Apache 稀疏请求量及三个来源的 5xx 计数分别加 100。5xx 只修改该指标。所有场景从每小时第 10 分钟开始，尖峰持续一个点，其他场景持续六个点。未改变输入的场景跳过。另测缺失数据，要求对应判定无效，单独检查注入前信号保持一致。
+- `raw_hits` 统计注入期间至少有一次报警的事件。`hits` 要求至少一个时间点在注入后报警且原始对照未报警。原始告警小时数和告警点数反映负担。原始日志没有事故标签，无法直接认定误报。
+- 配置名由策略、训练窗口和阈值组成。比较 Legacy、Balanced 单点、Balanced 三点中两点确认和在此基础上启用稀疏计数四组。阈值 95、99，训练窗 6、24 小时。世界杯只有一天，使用 6 小时。各配置仅比较共同可用的完整小时。报告中的固定开关对照使用 99 阈值，独立于自动选参。
+- 前 2/3 时段以 Legacy 99 的原始告警小时数为预算，优先选取覆盖完整且预算内各类平均检出率最高的配置。平分时优先告警小时更少、首个点检出更多、保留参考配置或无需额外稀疏处理的方案。最后 1/3 只用于验证，参数不会写回 Grafana。历史逐小时更新，窗口重叠，事件不能当作独立样本。相关性至少需要两个周期，数据不足或方差为零时留空。
+- 有标签的 NYC Taxi 测试段共 607 个半小时点，只有一个连续异常事件。K-means、Dynamics 和 Forecast 用各自固定参数对同一段评分。按点统计只使用有标签且有判定的点，事件命中要求异常段内至少一次报警。误报次数只统计在已确认正常点开始的报警段，按有效标注时长折算每天次数。不能用一个事件选出通用最佳模型。
+- 首报从事件开始算到首个命中区间结束。恢复从事件结束算到首个无告警区间结束。只对命中且能观察到恢复的数据统计恢复时间，需结合 `recovered` 查看。时间不含 Grafana Pending、通知路由与投递延迟。
+
+## 加入人工复核结果
+
+CSV 每行标记原始日志中的一个五分钟区间，使用起点的 Unix 毫秒时间戳。以下为格式示例，标签仅作示意。
+
+```csv
+source,metric,timestamp_ms,is_anomaly
+elastic-apache,requests,1432083600000,0
+elastic-apache,requests,1432083900000,1
+```
+
+```bash
+python3 scripts/quality/evaluate.py --feedback reviews.csv --output artifacts/http-reviewed
+```
+
+使用 `zanbil`、`worldcup98` 或 `elastic-apache`，指标为 `requests` 或 `5xx`。0 表示已确认正常，1 表示已确认异常。未审核点省略。时间应在对应数据源共同可评估的原始时段内。重复、错位和超界记录会报错。尽量连续标记事故前后，抽样标注的每日误报次数可能偏离实际。复核结果进入有标签评估，独立于注入选参。
+
+## 回归检查
+
+```bash
+python3 -m unittest discover -s scripts/quality
+python3 scripts/quality/evaluate.py
+```
+
+CI 在后端测试中执行上述命令，发布摘要和 `detector-quality` 产物。检查[固定基线](../scripts/quality/baseline.csv)所列全时段组合。事件数量要求相同，命中、有效点和真阳性有下限，原始告警小时、告警点、误报次数、假阳性和首报时间有上限，空白字段跳过。评估缺失、数据覆盖下降或越界时返回非零。数据源、评估时间范围或算法变化后，先检查逐点差异和告警负担，再决定是否调整基线。

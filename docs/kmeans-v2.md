@@ -31,6 +31,7 @@ Grafana 指标 `alert4ml_models_total` 的 `algorithm="kmeans"` 统计集合级�
   "quorumPercent": 75,
   "partialReady": false,
   "noiseFilter": true,
+  "sparseCounts": false,
   "windowPoints": 1,
   "confirmPoints": 1,
   "recoveryPoints": 1,
@@ -51,6 +52,12 @@ Grafana 指标 `alert4ml_models_total` 的 `algorithm="kmeans"` 统计集合级�
 - `percentile` 在从高到低排列的分数中按所需比例插值。`weighted` 按各训练窗口的有效覆盖率加权，权重上限为 1。三者都使用 `quorumPercent`（1–100）。阈值比较包含等号。
 - `smoothing` 是当前分数的指数平滑权重，大于 0 且不超过 1。1 关闭平滑。Balanced 和 Seasonal 可用 `cusumLimit` 开启双向累计偏移。各模型标准化水平截断到 ±3 后求平均，每步扣除 0.5 的容差。累计量与上限的比例映射到 0–100，和已平滑的集成分数取较高值。0 关闭累计偏移。
 - 最近 `windowPoints` 个有效点中至少 `confirmPoints` 次命中才确认。连续 `recoveryPoints` 次未满足此条件后恢复。窗口和恢复长度范围均为 1–4096。每个重训边界和数据缺口都会重置状态。即使只查询一个点，后端也会重放本段内较早的数据来完成多点确认。Grafana 的 Pending 时间仍会另外生效。
+
+### 稀疏请求计数
+
+Balanced 的 **Sparse request counts** 开关默认关闭。只适用于各采样区间独立统计的非负整数计数。最近一个完整训练窗必须至少有 48 点，时间连续且至少 80% 为零。其他情况下沿用原评分。不要对累计计数器、速率、比例或插值序列启用。
+
+对历史相邻两点取较小值，统计其中严格小于当前与前一点较小值的比例，再乘 100。将该分数与模型投票后的分数取较大值，再执行平滑、过滤和多点确认。孤立高点无法单独抬高该附加分数。若历史相邻点从未同时为正，即使连续的小计数也可能得到 100 分。请先通过[回放对照](http-detection-quality.md)核对原始告警点和持续时间。
 
 ### 误报过滤
 

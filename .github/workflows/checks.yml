@@ -56,9 +56,33 @@ jobs:
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup show active-toolchain
       - run: cargo fmt --all --check
+      - name: Test offline HTTP log replay fixtures and API
+        working-directory: .
+        run: cargo test --locked --manifest-path scripts/mock-metrics/Cargo.toml
       - run: cargo check --locked --release -p rsod-backend
       - run: cargo test --locked -p rsod-storage -p rsod-kmeans postgres_ -- --ignored
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: Check detector quality on HTTP replay and labeled data
+        working-directory: .
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          python3 -m unittest discover -s scripts/quality
+          python3 scripts/quality/evaluate.py
+      - name: Publish detector quality summary
+        if: always()
+        working-directory: .
+        run: |
+          if [ -f artifacts/http-eval/report.md ]; then
+            cat artifacts/http-eval/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: detector-quality
+          path: artifacts/http-eval/
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build Linux plugin and database probe
         run: |

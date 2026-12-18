@@ -115,15 +115,6 @@ impl Detector for DynamicsEngine {
         if req.current.is_empty() {
             return Err(RsodError::Detection("frame has no rows".to_string()));
         }
-        if req.history.is_empty() {
-            return Err(RsodError::Detection(
-                "historyFrame has no rows (filtered out by time range): \
-                 extend History TimeRange (Weekly needs ≥7d) and confirm the \
-                 upstream query returns data before the panel start"
-                    .to_string(),
-            ));
-        }
-
         let result = dynamics_detect(req.current, req.history, &config)?;
         Ok(DetectOutput {
             result,

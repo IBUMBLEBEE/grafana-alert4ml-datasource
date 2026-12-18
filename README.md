@@ -67,6 +67,12 @@ make
 
 See the [optimization tracker](docs/optimization-tracker.md) for known issues and verification steps. The [Rust error handling guide](docs/rust-error-handling.md) covers error types, Grafana status codes and migration examples.
 
+### Debug with website traffic
+
+[Replay public HTTP traffic in Grafana](scripts/mock-metrics/REPLAY.md) from Zanbil Nginx, the 1998 World Cup site and Elastic Apache. The local fixtures support original speed, accelerated playback and checks against the Alert4ML visualization and alert outputs.
+
+Run `python3 scripts/quality/evaluate.py` to [compare detectors and check for regressions](docs/http-detection-quality.md). The report includes paired fault injections, labeled event metrics and a time-based holdout. An optional Grafana dashboard compares the sparse count setting on the same Apache traffic.
+
 ## Demo
 
 ![forcast](https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/blob/main/src/img/forcast.png)

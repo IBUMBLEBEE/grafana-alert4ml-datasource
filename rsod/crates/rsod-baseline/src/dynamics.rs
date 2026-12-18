@@ -105,7 +105,7 @@ impl BaselineConfig {
     }
 
     pub fn validate(&self) -> rsod_core::Result<()> {
-        if self.std_dev_multiplier <= 0.0 {
+        if !self.std_dev_multiplier.is_finite() || self.std_dev_multiplier <= 0.0 {
             return Err(rsod_core::RsodError::Validation(
                 "std_dev_multiplier must be > 0",
             ));
@@ -301,19 +301,14 @@ pub fn dynamics_detect(
     history: TimeSeriesInput<'_>,
     config: &BaselineConfig,
 ) -> rsod_core::Result<DetectionResult> {
-    let n = current.len();
-    if n == 0 {
-        return Ok(DetectionResult {
-            timestamps: vec![],
-            values: vec![],
-            observed_values: vec![],
-            anomalies: vec![],
-            scores: None,
-            validity: None,
-            diagnostics: None,
-            upper_bound: Some(vec![]),
-            lower_bound: Some(vec![]),
-        });
+    config.validate()?;
+    if current.len() != current.values.len() || history.len() != history.values.len() {
+        return Err(rsod_core::RsodError::Validation(
+            "Dynamics timestamp/value length mismatch",
+        ));
+    }
+    if current.is_empty() || history.is_empty() {
+        return DetectionResult::warming_up(current, "No historical observations for this series");
     }
 
     // ── current DataFrame ──
@@ -332,11 +327,6 @@ pub fn dynamics_detect(
         Column::new("season_key".into(), &cur_keys),
     ])
     .map_err(crate::baseline_error)?;
-
-    // ── empty history → cold start (all NaN) ──
-    if history.is_empty() {
-        return Ok(cold_start_result(&cur_ts_ms, &cur_vals));
-    }
 
     // ── history DataFrame ──
     let current_start_secs = cur_ts.iter().copied().fold(f64::INFINITY, f64::min) as i64;
@@ -455,7 +445,7 @@ pub fn dynamics_detect(
     let mut timestamps = Vec::with_capacity(n_rows);
     let mut values = Vec::with_capacity(n_rows);
     let mut observed_values = Vec::with_capacity(n_rows);
-    let mut anomalies = Vec::with_capacity(n_rows);
+
     let mut upper_bound = Vec::with_capacity(n_rows);
     let mut lower_bound = Vec::with_capacity(n_rows);
 
@@ -476,7 +466,7 @@ pub fn dynamics_detect(
                 values.push(f64::NAN);
                 upper_bound.push(f64::NAN);
                 lower_bound.push(f64::NAN);
-                anomalies.push(0.0);
+
                 continue;
             }
         };
@@ -491,46 +481,17 @@ pub fn dynamics_detect(
         values.push(baseline);
         upper_bound.push(upper);
         lower_bound.push(lower);
-
-        if cur.is_finite() && (cur < lower || cur > upper) {
-            anomalies.push(1.0);
-        } else {
-            anomalies.push(0.0);
-        }
     }
 
-    Ok(DetectionResult {
+    DetectionResult::from_bounds(
         timestamps,
-        values,
         observed_values,
-        anomalies,
-        scores: None,
-        validity: None,
-        diagnostics: None,
-        upper_bound: Some(upper_bound),
-        lower_bound: Some(lower_bound),
-    })
+        values,
+        lower_bound,
+        upper_bound,
+        "No matching historical bucket. Extend the history or select a shorter cycle.",
+    )
 }
-
-/// Cold-start result when history is empty.
-fn cold_start_result(ts_ms: &[i64], observed_values: &[f64]) -> DetectionResult {
-    let n = ts_ms.len();
-    DetectionResult {
-        timestamps: ts_ms.to_vec(),
-        values: vec![f64::NAN; n],
-        observed_values: observed_values.to_vec(),
-        anomalies: vec![0.0; n],
-        scores: None,
-        validity: None,
-        diagnostics: None,
-        upper_bound: Some(vec![f64::NAN; n]),
-        lower_bound: Some(vec![f64::NAN; n]),
-    }
-}
-
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-//  Tests
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[cfg(test)]
 mod tests {
@@ -683,8 +644,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.timestamps.len(), 1);
+        assert_eq!(r.validity.as_deref(), Some([false].as_slice()));
         assert!(r.values[0].is_nan());
         assert!(r.upper_bound.as_ref().unwrap()[0].is_nan());
+    }
+
+    #[test]
+    fn missing_buckets_and_observations_recover_at_first_matching_point() {
+        let history = TimeSeriesInput::new(&[0., 300., 7200., 7500.], &[10., 10., 10., 10.]);
+        let current =
+            TimeSeriesInput::new(&[86400., 86700., 90000., 93600.], &[10., f64::NAN, 0., 50.]);
+        let cfg = BaselineConfig {
+            trend: Trend::Daily,
+            transition_minutes: 0,
+            ..Default::default()
+        };
+        let result = dynamics_detect(current, history, &cfg).unwrap();
+        assert_eq!(result.validity.unwrap(), [true, false, false, true]);
+        assert_eq!(result.anomalies, [0., 0., 0., 1.]);
+        assert_eq!(
+            result.diagnostics.unwrap().readiness,
+            rsod_core::DetectionReadiness::PartialReady
+        );
     }
 
     #[test]

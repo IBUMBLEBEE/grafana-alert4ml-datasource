@@ -71,7 +71,7 @@ export function OutputSettings({
           ) : (
             <>
               Use Reduce Last({query.refId}), then Threshold above 0.5. Each labelled series returns 0 or 1 when ready.
-              Invalid points are null.
+              Invalid points are null. Check the No Data policy for empty windows.
             </>
           )}
         </QueryNotice>

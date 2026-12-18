@@ -212,6 +212,13 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
           width={28}
         />
       </InlineField>
+      {detectType === Alert4MLBaselineDetectType.Dynamics &&
+        (hyperParams as DynamicsParams)?.trend === 'weekly' &&
+        historyDurationMs < 7 * 86400000 && (
+          <div role="status">
+            Weekly needs matching weekdays. Use at least 7 days of history to avoid missing decisions.
+          </div>
+        )}
       {detectType === Alert4MLDetectType.Kmeans && historyDurationMs < minimumHistoryMs && (
         <div role="status">
           K-means extends this history to {Number((minimumHistoryMs / 3600000).toFixed(2))} h for the selected training

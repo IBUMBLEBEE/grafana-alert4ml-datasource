@@ -4,6 +4,7 @@ mod ensemble;
 mod features;
 mod model;
 mod noise;
+mod sparse;
 mod storage;
 mod v2;
 pub use v2::{Calibration, Profile, Scoring, V2Options, Vote};

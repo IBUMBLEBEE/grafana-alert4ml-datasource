@@ -28,7 +28,7 @@ export const OUTPUT_MODE_OPTIONS: Array<SelectableValue<Alert4MLOutputMode>> = [
   {
     label: 'Alert signal',
     value: Alert4MLOutputMode.AlertSignal,
-    description: 'One finite 0/1 anomaly series per input series for Grafana Alerting',
+    description: 'One series per input with 0 for normal, 1 for anomalous and null for unavailable',
   },
 ];
 
@@ -110,6 +110,7 @@ export interface KmeansV2Params {
   quorumPercent: number;
   partialReady: boolean;
   noiseFilter: boolean;
+  sparseCounts: boolean;
   confirmPoints: number;
   windowPoints: number;
   recoveryPoints: number;
@@ -124,6 +125,7 @@ export const DEFAULT_KMEANS_V2: KmeansV2Params = {
   quorumPercent: 75,
   partialReady: false,
   noiseFilter: true,
+  sparseCounts: false,
   confirmPoints: 1,
   windowPoints: 1,
   recoveryPoints: 1,

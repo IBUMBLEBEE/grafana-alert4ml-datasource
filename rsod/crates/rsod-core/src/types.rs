@@ -82,6 +82,32 @@ pub enum DetectionReadiness {
     Unavailable,
 }
 
+/// Forecast training coverage and out-of-sample errors at the last model anchor.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastDiagnostics {
+    #[serde(default)]
+    pub n_lags: usize,
+    #[serde(default)]
+    pub interval_mode: String,
+    #[serde(default)]
+    pub interval_sigma: Option<f64>,
+    #[serde(default)]
+    pub adaptive_path: Option<String>,
+    #[serde(default)]
+    pub patterns_enabled: bool,
+    #[serde(default)]
+    pub latest_pattern: Option<String>,
+    pub history_points: usize,
+    pub usable_history: usize,
+    /// (lag in samples, finite training pairs), including unsupported periods.
+    pub period_pairs: Vec<(usize, usize)>,
+    pub calibration_enabled: bool,
+    pub calibration_points: usize,
+    pub holdout_mae: Option<f64>,
+    pub previous_value_mae: Option<f64>,
+}
+
 /// Model-level diagnostics for detectors with a training lifecycle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectionDiagnostics {
@@ -90,6 +116,8 @@ pub struct DetectionDiagnostics {
     pub required_models: usize,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<ForecastDiagnostics>,
 }
 
 /// Result of anomaly detection, containing scores and optional bounds.
@@ -122,6 +150,106 @@ pub struct DetectionResult {
     pub lower_bound: Option<Vec<f64>>,
 }
 
+impl DetectionResult {
+    /// Dynamics and Forecast share the same nullable decision contract.
+    /// A finite observation alone is insufficient evidence of normality.
+    pub fn from_bounds(
+        timestamps: Vec<i64>,
+        observed_values: Vec<f64>,
+        values: Vec<f64>,
+        mut lower: Vec<f64>,
+        mut upper: Vec<f64>,
+        missing_reason: &str,
+    ) -> crate::Result<Self> {
+        let n = timestamps.len();
+        if [
+            observed_values.len(),
+            values.len(),
+            lower.len(),
+            upper.len(),
+        ]
+        .iter()
+        .any(|&len| len != n)
+        {
+            return Err(crate::RsodError::Validation("misaligned detection columns"));
+        }
+        let mut validity = Vec::with_capacity(n);
+        let mut anomalies = Vec::with_capacity(n);
+        let mut fitted = 0;
+        for i in 0..n {
+            let available = values[i].is_finite()
+                && lower[i].is_finite()
+                && upper[i].is_finite()
+                && lower[i] <= upper[i];
+            if !available {
+                lower[i] = f64::NAN;
+                upper[i] = f64::NAN;
+            }
+            fitted += usize::from(available);
+            let x = observed_values[i];
+            let valid = available && x.is_finite();
+            validity.push(valid);
+            anomalies.push(if valid && (x < lower[i] || x > upper[i]) {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        let (readiness, reason) = if fitted == 0 {
+            (
+                DetectionReadiness::WarmingUp,
+                Some(missing_reason.to_owned()),
+            )
+        } else if !validity.iter().any(|v| *v) {
+            (
+                DetectionReadiness::Unavailable,
+                Some("No usable observations".into()),
+            )
+        } else if fitted < n {
+            (
+                DetectionReadiness::PartialReady,
+                Some(missing_reason.to_owned()),
+            )
+        } else {
+            (DetectionReadiness::Ready, None)
+        };
+        Ok(Self {
+            timestamps,
+            values,
+            observed_values,
+            anomalies,
+            validity: Some(validity),
+            scores: None,
+            lower_bound: Some(lower),
+            upper_bound: Some(upper),
+            diagnostics: Some(DetectionDiagnostics {
+                readiness,
+                active_models: usize::from(fitted > 0),
+                required_models: 1,
+                reason,
+                forecast: None,
+            }),
+        })
+    }
+
+    pub fn warming_up(current: TimeSeriesInput<'_>, reason: &str) -> crate::Result<Self> {
+        let n = current.len();
+        Self::from_bounds(
+            current
+                .timestamps
+                .iter()
+                .copied()
+                .map(epoch_millis)
+                .collect(),
+            current.values.to_vec(),
+            vec![f64::NAN; n],
+            vec![f64::NAN; n],
+            vec![f64::NAN; n],
+            reason,
+        )
+    }
+}
+
 /// Classification of a time-series based on its statistical properties.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SeriesCharacteristic {
@@ -149,7 +277,27 @@ pub enum TrendDirection {
 
 #[cfg(test)]
 mod tests {
-    use super::epoch_millis;
+    use super::{epoch_millis, DetectionResult};
+
+    #[test]
+    fn invalid_intervals_and_missing_observations_cannot_fire_or_report_normal() {
+        let r = DetectionResult::from_bounds(
+            vec![0, 1, 2, 3, 4, 5],
+            vec![2., 1., 4., f64::NAN, 2., 4.],
+            vec![1., 1., 1., 1., 1., 1.],
+            vec![0., 0., 0., 0., 2., 0.],
+            vec![2., f64::NAN, f64::INFINITY, 2., 1., 2.],
+            "missing",
+        )
+        .unwrap();
+        assert_eq!(
+            r.validity.unwrap(),
+            [true, false, false, false, false, true]
+        );
+        assert_eq!(r.anomalies, [0., 0., 0., 0., 0., 1.]);
+        assert!(r.upper_bound.unwrap()[4].is_nan());
+        assert!(DetectionResult::from_bounds(vec![1], vec![], vec![], vec![], vec![], "").is_err());
+    }
 
     #[test]
     fn grafana_milliseconds_survive_conversion_through_epoch_seconds() {

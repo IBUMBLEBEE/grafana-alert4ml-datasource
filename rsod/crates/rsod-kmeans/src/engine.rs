@@ -486,6 +486,20 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         req.interval_ms,
         options.profile(),
     )?;
+    let sparse = if options
+        .v2
+        .as_ref()
+        .is_some_and(|v| v.sparse_counts && v.profile == crate::Profile::Balanced)
+    {
+        crate::sparse::SparseCounts::fit(
+            req.history,
+            anchor,
+            options.train_window_secs,
+            req.interval_ms,
+        )
+    } else {
+        None
+    };
     let mut decision = crate::v2::Decision::default();
     let mut noise = if filter_enabled {
         crate::noise::NoiseFilter::new(&timestamps, &values, req.interval_ms, &ensemble.models)
@@ -515,6 +529,10 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
                 noise
                     .as_mut()
                     .is_none_or(|filter| filter.permits(result_index + skip)),
+                // A valid feature already guarantees eight contiguous preceding points.
+                sparse
+                    .as_ref()
+                    .map(|s| s.score(values[result_index + skip - 1], values[result_index + skip])),
             )
         } else {
             ensemble
@@ -548,6 +566,7 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
             readiness,
             active_models,
             required_models: options.min_models_for_alert,
+            forecast: None,
             reason,
         }),
         upper_bound: None,

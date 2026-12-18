@@ -532,8 +532,9 @@ async fn process_history_current_dual_query(
                 continue;
             };
             if let Some(diagnostics) = &result.diagnostics {
-                crate::metrics::readiness(&diagnostics.readiness);
+                crate::metrics::readiness(engine.name(), &diagnostics.readiness);
             }
+            let status = crate::render::readiness_metadata(engine.name(), &result);
             if query_json.render_mode() != RenderMode::AlertSignal
                 && query_plan.display_interval_ms > query_plan.detect_interval_ms
             {
@@ -549,17 +550,23 @@ async fn process_history_current_dual_query(
                 )?;
             }
             let series_name = series_display_name(f, &query_json.series_label);
-            new_frames.push(
-                series_key,
-                render_detection(
-                    f,
-                    &result,
-                    method,
-                    &query.ref_id,
-                    &series_name,
-                    query_json.render_mode(),
-                )?,
+            let mut frame = render_detection(
+                f,
+                &result,
+                method,
+                &query.ref_id,
+                &series_name,
+                query_json.render_mode(),
             )?;
+            if let Some(status) = status {
+                frame
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .custom
+                    .get_or_insert_with(Default::default)
+                    .insert("alert4ml".into(), status);
+            }
+            new_frames.push(series_key, frame)?;
         }
         cursor = end;
         if cursor < query_plan.eval_range.to.timestamp_millis() {

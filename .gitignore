@@ -48,6 +48,9 @@ ci/
 
 target
 examples
+!/rsod/crates/rsod-backend/examples/
+/rsod/crates/rsod-backend/examples/*
+!/rsod/crates/rsod-backend/examples/http_eval.rs
 *.so
 build_target
 *.local
