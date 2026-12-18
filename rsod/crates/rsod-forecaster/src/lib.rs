@@ -1,4 +1,5 @@
 mod adaptive;
+mod conformal;
 mod engine;
 mod intervals;
 mod lags;
@@ -264,6 +265,7 @@ pub fn forecast_with_storage(
 #[derive(Default)]
 struct Policy {
     mode: IntervalMode,
+    coverage: f64,
     patterns: adaptive::PatternOptions,
     step_ms: Option<i64>,
 }
@@ -285,7 +287,7 @@ fn forecast_impl(
     } = policy;
     let storage = storage.filter(|_| !options.uuid.is_empty());
     let n_lags = options.n_lags.unwrap_or(24);
-    let std_dev_multiplier = options.std_dev_multiplier.unwrap_or(2.0);
+    let mut std_dev_multiplier = options.std_dev_multiplier.unwrap_or(2.0);
     let allow_negative_bounds = options.allow_negative_bounds.unwrap_or(false);
 
     if history_data.len() != history_data.values.len() || data.len() != data.values.len() {
@@ -348,6 +350,23 @@ fn forecast_impl(
         Ok(result)
     };
     let mut mode = mode;
+    if mode == IntervalMode::Conformal {
+        if let Some(result) =
+            conformal::forecast(history_data, data, options, storage, policy, &mut stats)?
+        {
+            return attach(result, stats);
+        }
+        if allow_negative_bounds {
+            // Count intervals clamp at zero. Use a signed band when the
+            // chronological split has too few samples to calibrate.
+            mode = IntervalMode::Standard;
+            std_dev_multiplier = 2.;
+            stats.interval_mode = mode.name().into();
+            stats.calibration_enabled = false;
+        } else {
+            mode = IntervalMode::Adaptive;
+        }
+    }
     let mut stability_step = None;
     if mode == IntervalMode::Adaptive {
         let step = step_ms.filter(|s| *s > 0).ok_or(RsodError::Validation(

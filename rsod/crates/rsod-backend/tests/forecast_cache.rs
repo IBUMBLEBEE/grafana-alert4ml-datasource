@@ -127,4 +127,15 @@ fn concurrent_forecast_misses_share_one_fit_and_only_reuse_matching_history() {
     assert_eq!(MODEL_USAGE.counts(), (10, 8));
     standalone(43);
     assert_eq!(MODEL_USAGE.counts(), (11, 8));
+    let first = run(&values, "conformal", 100.);
+    let changed = run(&values, "conformal", 1e6);
+    let repeated = run(&values, "conformal", 100.);
+    assert_eq!(first.values[0], changed.values[0]);
+    assert_eq!(first.values, repeated.values);
+    assert_eq!(first.anomalies, repeated.anomalies);
+    assert_eq!(first.upper_bound, repeated.upper_bound);
+    assert_eq!(MODEL_USAGE.counts(), (12, 10));
+    values[299] += 50.;
+    run(&values, "conformal", 100.);
+    assert_eq!(MODEL_USAGE.counts(), (13, 10));
 }

@@ -145,3 +145,17 @@ it('enables automatic selection for new queries and preserves saved manual lag s
   });
   expect(changed.mock.calls[1][0]).toEqual({ nLags: 4, autoLags: true });
 });
+
+it('keeps nominal coverage separate from alert controls and advanced JSON', () => {
+  const changed = jest.fn();
+  render(<Forecast params={{ intervalMode: 'conformal', nLags: 5, stdDevMultiplier: 3 }} onParamsChange={changed} />);
+  const [, coverage] = screen.getAllByRole('combobox') as HTMLSelectElement[];
+  expect(coverage.value).toBe('0.95');
+  expect(screen.queryByDisplayValue('3')).toBeNull();
+  fireEvent.change(coverage, { target: { value: '0.99' } });
+  expect(changed.mock.calls[0][0]).toMatchObject({ intervalMode: 'conformal', coverage: 0.99 });
+  fireEvent.change(screen.getByDisplayValue(/nLags/), { target: { value: '{"nLags":7,"coverage":1}' } });
+  expect(changed.mock.calls[1][0].coverage).toBeUndefined();
+  fireEvent.click(screen.getByLabelText('Detect sustained shifts'));
+  expect(changed.mock.calls[2][0].detectShifts).toBe(false);
+});

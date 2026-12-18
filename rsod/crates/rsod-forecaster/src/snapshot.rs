@@ -92,6 +92,10 @@ impl Scorer {
         self.trees.len()
     }
 
+    pub fn truncate(&mut self, n: usize) {
+        self.trees.truncate(n);
+    }
+
     pub fn predict(&self, matrix: &Matrix<f64>) -> Vec<f64> {
         self.predict_n(matrix, self.len())
     }

@@ -82,10 +82,41 @@ pub enum DetectionReadiness {
     Unavailable,
 }
 
+/// Prequential diagnostics. Each horizon refers to a completed window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HorizonDiagnostics {
+    pub buckets: usize,
+    pub calibration_points: usize,
+    pub radius: f64,
+    pub prediction: Option<f64>,
+    pub observed: Option<f64>,
+    pub alarm: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConformalDiagnostics {
+    pub coverage: f64,
+    pub fallback: bool,
+    pub training_points: usize,
+    pub validation_points: usize,
+    pub validation_mae: f64,
+    pub baseline_mae: f64,
+    pub trees: usize,
+    pub learning_rate: f64,
+    pub online_updates: usize,
+    pub drift_events: usize,
+    pub drift_active: bool,
+    pub horizons: Vec<HorizonDiagnostics>,
+}
+
 /// Forecast training coverage and out-of-sample errors at the last model anchor.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformal: Option<ConformalDiagnostics>,
     #[serde(default)]
     pub n_lags: usize,
     #[serde(default)]

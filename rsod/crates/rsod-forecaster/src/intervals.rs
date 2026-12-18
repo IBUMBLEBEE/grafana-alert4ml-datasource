@@ -10,6 +10,7 @@ pub enum IntervalMode {
     Calibrated,
     Dynamic,
     Adaptive,
+    Conformal,
     Holdout,
 }
 
@@ -19,13 +20,17 @@ impl IntervalMode {
             Self::Standard => "standard",
             Self::Calibrated => "calibrated",
             Self::Dynamic => "dynamic",
+            Self::Conformal => "conformal",
             Self::Adaptive => "adaptive",
             Self::Holdout => "holdout",
         }
     }
 
     pub(crate) fn needs_holdout(self) -> bool {
-        matches!(self, Self::Calibrated | Self::Holdout | Self::Adaptive)
+        matches!(
+            self,
+            Self::Calibrated | Self::Holdout | Self::Adaptive | Self::Conformal
+        )
     }
 }
 

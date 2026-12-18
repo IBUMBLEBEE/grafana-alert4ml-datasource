@@ -16,6 +16,16 @@ interface DetectorMetadata {
     intervalMode?: string;
     intervalSigma?: number;
     adaptivePath?: string;
+    conformal?: {
+      coverage: number;
+      fallback: boolean;
+      trees: number;
+      learningRate: number;
+      onlineUpdates: number;
+      driftEvents: number;
+      driftActive: boolean;
+      horizons: Array<{ buckets: number; radius: number; prediction?: number | null; observed?: number | null }>;
+    };
     patternsEnabled?: boolean;
     shiftsEnabled?: boolean;
     freezesEnabled?: boolean;
@@ -45,6 +55,26 @@ export function DetectorStatus({ series, refId, detector }: { series?: DataFrame
       info.reason,
     ];
     if (forecast) {
+      const model = forecast.conformal;
+      if (model?.fallback) {
+        parts.push(
+          forecast.intervalMode === 'standard'
+            ? 'Signed 2σ fallback · insufficient calibration history'
+            : 'Adaptive fallback · short history or sparse counts'
+        );
+      } else if (model) {
+        parts.push(
+          `${(model.coverage * 100).toFixed(1)}% target coverage`,
+          `${model.trees} trees · learning rate ${model.learningRate}`,
+          `${model.onlineUpdates} online updates · ${model.driftEvents} drift events`,
+          model.driftActive && 'fast adaptation active',
+          ...model.horizons.map((h) =>
+            h.prediction == null
+              ? `${h.buckets}-bucket forecast pending`
+              : `${h.buckets}-bucket forecast ${h.prediction.toPrecision(4)} ± ${h.radius.toPrecision(4)}`
+          )
+        );
+      }
       parts.push(
         forecast.nLags != null && `${forecast.nLags} lag features`,
         forecast.lagReference,

@@ -11,6 +11,7 @@ const DEDICATED_KEYS: Array<keyof ForecastParams> = [
   'allowNegativeBounds',
   'calibrateIntervals',
   'intervalMode',
+  'coverage',
   'detectPatterns',
   'detectShifts',
   'detectFreezes',
@@ -34,6 +35,7 @@ const INTERVAL_MODES: Array<{ value: ForecastIntervalMode; label: string }> = [
   { value: 'calibrated', label: 'Calibrate intervals' },
   { value: 'dynamic', label: 'Dynamic 2–3σ (experimental)' },
   { value: 'adaptive', label: 'Adaptive counts (experimental)' },
+  { value: 'conformal', label: 'Conformal (experimental)' },
   { value: 'holdout', label: 'Holdout σ (experimental)' },
 ];
 
@@ -108,7 +110,7 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
       </InlineField>
       <InlineField
         label="Prediction interval"
-        tooltip="Adaptive counts can use the previous observation during short histories."
+        tooltip="Adaptive counts can use the previous observation during short histories. Conformal tunes the model on historical data and learns from each completed sample."
       >
         <Combobox<ForecastIntervalMode>
           options={INTERVAL_MODES}
@@ -119,16 +121,39 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
           }
         />
       </InlineField>
-      {mode === 'adaptive' && (
+      {mode === 'conformal' && (
         <>
+          <InlineField
+            label="Target coverage"
+            tooltip="Nominal coverage of the one-step prediction interval. Drift and correlated samples can change observed coverage."
+          >
+            <Combobox<number>
+              aria-label="Target coverage"
+              options={[0.8, 0.9, 0.95, 0.98, 0.99].map((value) => ({ value, label: Math.round(100 * value) + '%' }))}
+              width={14}
+              value={params.coverage ?? 0.95}
+              onChange={({ value }) => onParamsChange({ ...params, coverage: value })}
+            />
+          </InlineField>
           <div>
-            For non-negative values. Dense counts use separate limits and may use the previous value or return null
-            during warmup. Small positive fractional values use robust bounds. Sparse counts use dynamic bounds. Match
-            Detect Interval to the upstream samples.
+            Forecast learns from past errors and checks 4- and 16-bucket averages. Displayed bounds include noise
+            filters. Sustained shifts and freezes can trigger inside the band. Short histories and sparse counts use
+            Adaptive counts. With negative bounds enabled, short histories use a signed 2σ interval.
           </div>
+        </>
+      )}
+      {(mode === 'adaptive' || mode === 'conformal') && (
+        <>
+          {mode === 'adaptive' && (
+            <div>
+              For non-negative values. Dense counts use separate limits and may use the previous value or return null
+              during warmup. Small positive fractional values use robust bounds. Sparse counts use dynamic bounds. Match
+              Detect Interval to the upstream samples.
+            </div>
+          )}
           <InlineField
             label="Detect sustained shifts"
-            tooltip="Check repeated prediction errors and sustained changes from a stable historical level."
+            tooltip="Check repeated prediction errors and sustained changes from a stable historical level. In Conformal this also controls alarms from 4- and 16-bucket averages."
           >
             <InlineSwitch
               aria-label="Detect sustained shifts"
@@ -164,14 +189,16 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
       )}
       {mode !== 'dynamic' && mode !== 'adaptive' && (
         <>
-          <InlineField label="Std Dev Multiplier">
-            <Input
-              value={params.stdDevMultiplier ?? DEFAULT_FORECAST_PARAMS.stdDevMultiplier}
-              onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                onParamsChange({ ...params, stdDevMultiplier: parseFloat(event.target.value) })
-              }
-            />
-          </InlineField>
+          {mode !== 'conformal' && (
+            <InlineField label="Std Dev Multiplier">
+              <Input
+                value={params.stdDevMultiplier ?? DEFAULT_FORECAST_PARAMS.stdDevMultiplier}
+                onChange={(event: ChangeEvent<HTMLInputElement>) =>
+                  onParamsChange({ ...params, stdDevMultiplier: parseFloat(event.target.value) })
+                }
+              />
+            </InlineField>
+          )}
           <InlineField label="Allow Negative Bounds">
             <InlineSwitch
               value={params.allowNegativeBounds}

@@ -24,6 +24,7 @@ pub struct ForecastHyperParams {
     pub auto_lags: bool,
     pub std_dev_multiplier: f64,
     pub allow_negative_bounds: bool,
+    pub coverage: f64,
     pub interval_mode: IntervalMode,
     pub detect_shifts: bool,
     pub detect_freezes: bool,
@@ -49,6 +50,7 @@ impl Default for ForecastHyperParams {
             auto_lags: false,
             std_dev_multiplier: 2.0,
             allow_negative_bounds: false,
+            coverage: 0.95,
             interval_mode: IntervalMode::Standard,
             detect_shifts: true,
             detect_freezes: true,
@@ -86,6 +88,8 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
         // Old editors saved lowercase nlags. Both spellings may coexist.
         #[serde(default)]
         nlags: Option<usize>,
+        #[serde(default)]
+        coverage: Option<f64>,
         #[serde(rename = "intervalMode", default)]
         interval_mode: Option<IntervalMode>,
         #[serde(rename = "detectPatterns", default)]
@@ -157,6 +161,14 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     } else {
         IntervalMode::Standard
     });
+    if p.interval_mode == IntervalMode::Conformal {
+        p.coverage = raw.coverage.unwrap_or(p.coverage);
+        if !(0.80..=0.99).contains(&p.coverage) {
+            return Err(rsod_core::RsodError::Validation(
+                "Forecast coverage must be between 0.80 and 0.99",
+            ));
+        }
+    }
     p.iteration_limit = raw.iteration_limit;
     p.timeout = raw.timeout;
     p.stopping_rounds = raw.stopping_rounds;
@@ -264,6 +276,7 @@ impl Detector for ForecastEngine {
             req.storage,
             crate::Policy {
                 mode: fp.interval_mode,
+                coverage: fp.coverage,
                 patterns: crate::adaptive::PatternOptions {
                     shifts: fp.detect_shifts,
                     freezes: fp.detect_freezes,

@@ -178,10 +178,11 @@ export interface DynamicsParams {
   transitionMinutes?: number;
 }
 
-export type ForecastIntervalMode = 'standard' | 'calibrated' | 'dynamic' | 'holdout' | 'adaptive';
+export type ForecastIntervalMode = 'standard' | 'calibrated' | 'dynamic' | 'holdout' | 'adaptive' | 'conformal';
 
 export interface ForecastParams {
   intervalMode?: ForecastIntervalMode;
+  coverage?: number;
   /** Fallback for queries saved before the two controls were split. */
   detectPatterns?: boolean;
   detectShifts?: boolean;

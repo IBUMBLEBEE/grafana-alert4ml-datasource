@@ -694,6 +694,7 @@ fn model_uuid_for_query(
         if let Some(params) = training.as_object_mut() {
             for key in [
                 "intervalMode",
+                "coverage",
                 "detectPatterns",
                 "detectShifts",
                 "detectFreezes",
