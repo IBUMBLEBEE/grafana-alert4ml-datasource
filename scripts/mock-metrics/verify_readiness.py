@@ -94,6 +94,12 @@ def main():
     assert not state["forecast"].get("patternsEnabled")
     assert None not in bounds and world.count(1) > bounds.count(1)
     assert all(v <= u for u, v in zip(world, bounds))
+    freezes, state = replay("worldcup98", "forecast", dict(adaptive, detectPatterns=False, detectFreezes=True))
+    assert state["forecast"]["freezesEnabled"] and not state["forecast"]["shiftsEnabled"]
+    shifts, state = replay("worldcup98", "forecast", dict(adaptive, detectFreezes=False))
+    assert state["forecast"]["shiftsEnabled"] and not state["forecast"]["freezesEnabled"]
+    assert world == [max(f, s) for f, s in zip(freezes, shifts)]
+    assert all(a <= b <= c for a, b, c in zip(bounds, freezes, world))
     dense, state = replay("zanbil", "forecast", adaptive)
     assert state["forecast"]["adaptivePath"] == "separate residual tails"
     assert state["forecast"]["calibrationPoints"] >= 100 and None not in dense
@@ -101,6 +107,30 @@ def main():
     assert state["forecast"]["adaptivePath"] == "sparse counts, dynamic interval"
     assert not state["forecast"].get("patternsEnabled")
     assert sparse == replay("elastic-apache", "forecast", dict(train, intervalMode="dynamic"), days=2)[0]
+    assert state["forecast"]["lagReference"] == "fixed lags"
+    automatic, state = replay("elastic-apache", "forecast", dict(adaptive, autoLags=True), days=2)
+    assert state["forecast"]["lagReference"].startswith("auto, cycle of ")
+    assert automatic != sparse and None not in automatic
+    assert automatic == replay("elastic-apache", "forecast", dict(adaptive, autoLags=True), days=2)[0]
+    assert sparse == replay("elastic-apache", "forecast", dict(adaptive, autoLags=False), days=2)[0]
+
+    conformal = dict(train, intervalMode="conformal", autoLags=True)
+    signals, state = replay("zanbil", "forecast", conformal)
+    model = state["forecast"]["conformal"]
+    assert not model["fallback"] and model["coverage"] == .95
+    assert [h["buckets"] for h in model["horizons"]] == [1, 4, 16]
+    assert model["onlineUpdates"] == len(signals) and None not in signals
+    _, more = replay("zanbil", "forecast", dict(conformal, coverage=.99))
+    other = more["forecast"]["conformal"]
+    assert other["coverage"] == .99 and other["horizons"][0]["radius"] >= model["horizons"][0]["radius"]
+    assert replay("zanbil", "forecast", conformal) == (signals, state)
+    short, state = replay("worldcup98", "forecast", conformal)
+    assert state["forecast"]["conformal"]["fallback"] and short == world
+    signed, state = replay("worldcup98", "forecast", dict(conformal, allowNegativeBounds=True))
+    assert state["forecast"]["conformal"]["fallback"] and state["forecast"]["intervalMode"] == "standard"
+    assert not state["forecast"]["calibrationEnabled"] and None not in signed
+    intermittent, state = replay("elastic-apache", "forecast", conformal, days=2)
+    assert state["forecast"]["conformal"]["fallback"] and intermittent == automatic
 
     single = dict(maxModels=1, minModelsForAlert=1, trainWindowSecs=86400,
                   retrainEverySecs=3600, minTrainVectors=20, seed=42, persistModel=False,

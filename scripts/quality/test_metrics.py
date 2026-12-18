@@ -25,6 +25,29 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             labeled([1], [], 5)
 
+    def test_false_positive_rate_uses_only_valid_normal_labels(self):
+        row = labeled([1, 1, 0, None, 1], [0, 1, 0, 0, None], 5)
+        self.assertEqual(row["false_positive_rate"], 0.5)
+        self.assertIsNone(labeled([1], [1], 5)["false_positive_rate"])
+
+    def test_duration_crosses_hours_and_stops_at_missing_points(self):
+        event = {"kind": "flat", "start": 1, "end": 2, "signals": [0] * 12}
+        rows = [
+            {"control": [0] * 10 + [1, 1], "events": [event]},
+            {"control": [1, None, 1, 1, 0, 1] + [0] * 6, "events": [event]},
+        ]
+        (result,) = paired(rows)
+        self.assertEqual((result["episodes"], result["two_plus"], result["three_plus"]), (3, 2, 1))
+
+    def test_forecast_gate_rejects_extra_false_or_sustained_alerts(self):
+        row = dict(source="zanbil", metric="requests", config="forecast-adaptive", kind="flat", split="all",
+                   control_coverage=1, event_coverage=1, events=89, hits=89, alert_points=140, two_plus=28, three_plus=10)
+        labels = dict(source="nab-nyc-taxi", metric="count", config="forecast-adaptive", events=1, hits=1,
+                      valid=607, false_starts=0, mttd_min=30, tp=21, fp=1)
+        errors = checks([row], [labels])
+        for field in ["two_plus=28", "three_plus=10", "fp=1"]:
+            self.assertTrue(any(field in error for error in errors))
+
     def test_paired_only_counts_new_evidence(self):
         events = [
             {"kind": "burst", "start": 1, "end": 3, "signals": [0, 1, 1, 0]},
@@ -79,6 +102,15 @@ class QualityTests(unittest.TestCase):
         self.assertEqual([r["reviewed"] for r in manual], [1, 1])
         with self.assertRaises(ValueError):
             evaluate(trials, {("elastic-apache", "requests", start - BIN): 1})
+
+    def test_feedback_can_match_only_the_forecast_window(self):
+        start = 1548201600000
+        row = dict(source="zanbil", metric="requests", config="forecast-adaptive",
+                   start=start, control=[1] + [0] * 11, events=[])
+        _, labels, _, _ = evaluate([row], {("zanbil", "requests", start): 1})
+        self.assertEqual([(r["config"], r["tp"]) for r in labels], [("forecast-adaptive", 1)])
+        with self.assertRaisesRegex(ValueError, "outside evaluated hours"):
+            evaluate([row], {("zanbil", "requests", start - BIN): 1})
 
     def test_reject_duplicate_reviews(self):
         with tempfile.TemporaryDirectory() as d:

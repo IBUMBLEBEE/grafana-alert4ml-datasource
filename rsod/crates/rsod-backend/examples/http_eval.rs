@@ -44,19 +44,19 @@ fn parameters(profile: &str, hours: usize, threshold: u8) -> Value {
     p
 }
 
-// All events start at minute ten. Always use an independent copy, including
+// Always use an independent copy of the hour, including
 // for subsequent training, so the same control is shared by all injections.
-fn inject(original: &[f64], kind: &str) -> (Vec<f64>, usize) {
+fn inject(original: &[f64], kind: &str, start: usize) -> (Vec<f64>, usize) {
     let mut v = original.to_vec();
-    let end = if kind == "spike" { 3 } else { 8 };
-    for i in 2..end {
+    let end = start + if kind == "spike" { 1 } else { 6 };
+    for i in start..end {
         v[i] = match kind {
             "zero" => 0.,
             "drop80" => (original[i] * 0.2).round(),
             "spike" | "triple" => original[i] * 3.,
             "shift" => (original[i] * 1.4).round(),
-            "drift" => (original[i] * (1. - (i - 1) as f64 / 12.)).round(),
-            "flat" => original[1],
+            "drift" => (original[i] * (1. - (i - start + 1) as f64 / 12.)).round(),
+            "flat" => original[start - 1],
             "missing" => f64::NAN,
             "plus100" | "5xx" => original[i] + 100.,
             _ => unreachable!(),
@@ -93,6 +93,9 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
             "zero", "drop80", "triple", "spike", "drift", "shift", "flat", "missing",
         ]
     };
+    if source == "zanbil" && !errors {
+        forecast_replay(out, source, &times, &values, "adaptive");
+    }
     let metric = if errors { "5xx" } else { "requests" };
     for hours in [6, 24] {
         for profile in ["legacy", "balanced", "two_of_three", "sparse"] {
@@ -122,7 +125,7 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
                     let control = detect(original);
                     let mut events = Vec::new();
                     for &kind in cases {
-                        let (modified, end) = inject(original, kind);
+                        let (modified, end) = inject(original, kind, 2);
                         if modified == original {
                             continue;
                         }
@@ -149,8 +152,79 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
     }
 }
 
+// Train at each UTC day boundary. Replay each intervention with the original
+// prefix so that its lags and continuous evidence match a real refresh.
+fn forecast_replay(out: &mut dyn Write, source: &str, times: &[f64], values: &[f64], mode: &str) {
+    let late = source == "nasa-late";
+    let window = if late { 864 } else { 2016 };
+    let pos = if late { 4 } else { 2 };
+    let params =
+        json!({"intervalMode":mode,"autoLags":true,"periods":"24h,7d","seed":0,"numThreads":1});
+    let config = format!("forecast-{mode}");
+    for i in 1..times.len() {
+        if times[i] as i64 % 86400 != 0 {
+            continue;
+        }
+        // The short NASA replay starts after the final gap in August.
+        // Never interpolate missing buckets or train across the gaps.
+        if late && times[i] < 809_568_000. {
+            continue;
+        }
+        let start = i.saturating_sub(window);
+        if source.starts_with("nasa")
+            && (i < window
+                || i + 288 > times.len()
+                || times[start..i + 288]
+                    .windows(2)
+                    .any(|w| w[1] - w[0] != 300.))
+        {
+            continue;
+        }
+        let storage = rsod_storage::Storage::new(format!("forecast-{source}-{i}"), None);
+        let detect = |v: &[f64]| {
+            score(
+                &rsod_forecaster::ForecastEngine,
+                &DetectRequest {
+                    storage: Some(&storage),
+                    cancelled: None,
+                    uuid: uuid::Uuid::from_u128(i as u128).to_string(),
+                    history: TimeSeriesInput::new(&times[start..i], &values[start..i]),
+                    current: TimeSeriesInput::new(&times[i..i + v.len()], v),
+                    interval_ms: 300000,
+                    hyper_params: params.clone(),
+                },
+            )
+        };
+        let day = &values[i..(i + 288).min(values.len())];
+        let control = detect(day);
+        for (hour, original) in day.chunks_exact(12).enumerate() {
+            let offset = hour * 12;
+            let mut events = Vec::new();
+            for kind in [
+                "zero", "drop80", "triple", "spike", "drift", "shift", "flat",
+            ] {
+                let (modified, end) = inject(original, kind, pos);
+                if modified == original {
+                    continue;
+                }
+                let mut series = day[..offset].to_vec();
+                series.extend_from_slice(&modified);
+                let scores = detect(&series);
+                assert_eq!(scores[..offset + pos], control[..offset + pos]);
+                events.push(json!({"kind":kind,"start":pos,"end":end,"signals":&scores[offset..]}));
+            }
+            let trial = json!({
+                "source":source, "metric":"requests", "config":config,
+                "params":params, "start":times[i+offset] as i64*1000,
+                "control":&control[offset..offset+12], "events":events,
+            });
+            writeln!(out, "{trial}").unwrap();
+        }
+    }
+}
+
 fn labeled(out: &mut impl Write) {
-    let (ht, hv, _) = read_testdata_csv("realKnownCause/p7d_clean_hist_nyc_taxi.csv");
+    let (ht, hv, hl) = read_testdata_csv("realKnownCause/p7d_clean_hist_nyc_taxi.csv");
     let (t, v, labels) = read_testdata_csv("realKnownCause/p7d_anom_curr_nyc_taxi.csv");
     assert!(ht.last().unwrap() < &t[0]);
     for (index, (name, engine, params)) in [
@@ -163,6 +237,11 @@ fn labeled(out: &mut impl Write) {
             "dynamics",
             &rsod_baseline::DynamicsEngine,
             json!({"trend":"weekly","periodDays":28}),
+        ),
+        (
+            "forecast-adaptive",
+            &rsod_forecaster::ForecastEngine,
+            json!({"periods":"24h,7d","seed":42,"numThreads":1,"iterationLimit":32,"intervalMode":"adaptive","autoLags":true}),
         ),
         (
             "forecast",
@@ -191,11 +270,65 @@ fn labeled(out: &mut impl Write) {
         });
         writeln!(out, "{trial}").unwrap();
     }
+    // Rolling clean windows also guard against a detector that fires throughout
+    // normal traffic but happens to behave well on the single annotated event.
+    let start = ht.len() - 21 * 48;
+    let mut signals = Vec::new();
+    for i in (start..ht.len()).step_by(48) {
+        signals.extend(score(&rsod_forecaster::ForecastEngine, &DetectRequest {
+            storage: None, cancelled: None,
+            uuid: uuid::Uuid::from_u128(i as u128).to_string(),
+            history: TimeSeriesInput::new(&ht[i-336..i], &hv[i-336..i]),
+            current: TimeSeriesInput::new(&ht[i..i+48], &hv[i..i+48]),
+            interval_ms: 1800000,
+            hyper_params: json!({"intervalMode":"adaptive","autoLags":true,"periods":"24h,7d","seed":0,"numThreads":1}),
+        }));
+    }
+    let trial = json!({"source":"nab-nyc-taxi-clean","config":"forecast-adaptive",
+        "labels":&hl[start..],"signals":signals,"step":30});
+    writeln!(out, "{trial}").unwrap();
+}
+
+fn forecast_pairs(out: &mut impl Write, nasa: Option<String>) {
+    let zanbil = include_str!("../../../../scripts/mock-metrics/fixtures/zanbil.csv");
+    let run = |out: &mut dyn Write, source: &str, csv: &str| {
+        let (times, values): (Vec<_>, Vec<_>) = csv
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let mut cols = line.split(',');
+                let ms = cols.next().unwrap().parse::<i64>().unwrap();
+                let value = cols.next().unwrap().parse::<f64>().unwrap();
+                assert!(ms % 300_000 == 0 && value.is_finite() && value >= 0.);
+                (ms as f64 / 1000., value)
+            })
+            .unzip();
+        assert!(!times.is_empty() && times.windows(2).all(|w| w[1] > w[0]));
+        for mode in ["adaptive", "conformal"] {
+            forecast_replay(out, source, &times, &values, mode);
+        }
+    };
+    run(out, "zanbil", zanbil);
+    if let Some(path) = nasa {
+        let csv = std::fs::read_to_string(path).expect("NASA 5-minute request CSV");
+        assert!(matches!(
+            csv.lines().next(),
+            Some("timestamp_ms,value" | "timestamp_ms,requests")
+        ));
+        run(out, "nasa", &csv);
+        run(out, "nasa-late", &csv);
+    }
 }
 
 fn main() {
     let file = std::fs::File::create(std::env::args().nth(1).expect("output JSONL path")).unwrap();
     let mut out = BufWriter::new(file);
+    if let Some(action) = std::env::args().nth(2) {
+        assert_eq!(action, "--forecast-pairs");
+        forecast_pairs(&mut out, std::env::args().nth(3));
+        out.flush().unwrap();
+        return;
+    }
     for (source, data) in [
         (
             "zanbil",

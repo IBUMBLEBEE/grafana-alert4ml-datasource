@@ -47,6 +47,7 @@ def labeled(signals, labels, step):
         "coverage": ratio(len(pairs), known),
         "tp": tp,
         "fp": fp,
+        "false_positive_rate": ratio(fp, pairs.count((0, 0)) + fp),
         "fn": fn,
         "precision": ratio(tp, tp + fp),
         "recall": ratio(tp, tp + fn),
@@ -92,6 +93,8 @@ def paired(rows):
                     stats["recoveries"].append((i - b + 1) * 5)
                     break
     control = [s for row in rows for s in row["control"]]
+    # Keep runs across hour boundaries. Unavailable observations break a run.
+    lengths = [b - a for a, b in runs([s == 1 for s in control])]
     for kind, counts in by_kind.items():
         delays = counts["delays"]
         recoveries = counts["recoveries"]
@@ -100,6 +103,9 @@ def paired(rows):
             "hours": len(rows),
             "alert_hours": sum(1 in r["control"] for r in rows),
             "alert_points": control.count(1),
+            "episodes": len(lengths),
+            "two_plus": sum(n >= 2 for n in lengths),
+            "three_plus": sum(n >= 3 for n in lengths),
             "raw_hits": counts["raw_hits"],
             "control_coverage": ratio(len(control) - control.count(None), len(control)),
             "event_coverage": ratio(counts["valid"], counts["points"]),

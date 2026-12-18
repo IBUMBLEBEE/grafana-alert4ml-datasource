@@ -87,6 +87,7 @@ def feedback(path):
 def evaluate(trials, reviews):
     groups = defaultdict(lambda: defaultdict(list))
     annotated, summary, choices, profiles = [], [], [], []
+    forecast = defaultdict(list)
     for r in trials:
         if "labels" in r:
             annotated.append(
@@ -97,9 +98,24 @@ def evaluate(trials, reviews):
                     **labeled(r["signals"], r["labels"], r["step"]),
                 )
             )
+        elif r["config"] == "forecast-adaptive":
+            # Forecast uses daily anchors. Keep all its hours separate from
+            # the common K-means training windows and candidate ranking.
+            forecast[r["source"], r["metric"]].append(r)
         else:
             groups[r["source"], r["metric"]][r["config"]].append(r)
     matched = set()
+    for (source, metric), rows in forecast.items():
+        if any(b["start"] - a["start"] != 12 * BIN for a, b in itertools.pairwise(rows)):
+            raise ValueError("Non-contiguous Forecast replay")
+        key = dict(source=source, metric=metric, config="forecast-adaptive")
+        summary.extend(dict(**key, split="all", **row) for row in paired(rows))
+        keys = [(source, metric, r["start"] + i * BIN) for r in rows for i in range(12)]
+        matched.update(reviews.keys() & set(keys))
+        labels = [reviews.get(k) for k in keys]
+        if any(y is not None for y in labels):
+            decisions = [s for r in rows for s in r["control"]]
+            annotated.append(dict(**key, **labeled(decisions, labels, 5)))
     for (source, metric), runs in groups.items():
         # Compare short and long training windows on exactly the same hours.
         common = set.intersection(*({r["start"] for r in rows} for rows in runs.values()))
@@ -158,6 +174,8 @@ def checks(summary, annotated):
         "false_starts": operator.le,
         "alert_points": operator.le,
         "alert_hours": operator.le,
+        "two_plus": operator.le,
+        "three_plus": operator.le,
         "mttd_min": operator.le,
     }
     for row in summary:
@@ -211,15 +229,31 @@ def report(path, summary, annotated, choices, errors):
     lines.extend(
         [
             "",
+            "## Forecast 请求量回放",
+            "",
+            "连续告警段按五分钟采样点计数。各场景共用同一条原始时间序列。",
+            "",
+            "| 数据 | 场景 | 命中 / 注入 | 原始告警点 | 告警段 | ≥2 点 | ≥3 点 |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for r in summary:
+        if r["config"] == "forecast-adaptive":
+            lines.append(
+                "| {source} | {kind} | {hits}/{events} | {alert_points} | {episodes} | {two_plus} | {three_plus} |".format(**r)
+            )
+    lines.extend(
+        [
+            "",
             "## 已标注数据",
             "",
-            "| 数据源 | 指标 | 模型 | 有效 / 已标注 | 精确率 | 召回率 | F1 | 误报次数/天 | 事件命中 | 首报分钟 | 恢复分钟 |",
-            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| 数据源 | 指标 | 模型 | 有效 / 已标注 | 精确率 | 召回率 | F1 | 误报点率 | 误报次数/天 | 事件命中 | 首报分钟 | 恢复分钟 |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for r in annotated:
         lines.append(
-            "| {source} | {metric} | {config} | {valid}/{reviewed} | {precision} | {recall} | {f1} | {false_alerts_per_day} | {hits}/{events} | {mttd_min} | {recovery_min} |".format(
+            "| {source} | {metric} | {config} | {valid}/{reviewed} | {precision} | {recall} | {f1} | {false_positive_rate} | {false_alerts_per_day} | {hits}/{events} | {mttd_min} | {recovery_min} |".format(
                 **r
             )
         )

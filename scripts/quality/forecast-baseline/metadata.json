@@ -1,0 +1,62 @@
+{
+  "head": "386422034fd8381770f44f5a047b3c55021073b1",
+  "patch_sha256": "39dc23d45ef68b427a72e79a5a4e518504dd7643af5ce781e557edb6caf37026",
+  "rust": "rustc 1.93.0-nightly (b33119ffd 2025-12-04)",
+  "kernel": "6.12.0-211.16.1.el10_2.0.1.x86_64",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13600KF",
+  "cpus": 8,
+  "rayon_threads": 1,
+  "tick_hz": 100,
+  "worker_sha256": "fd0da39872a5592ac1a025dc961e19f43982ef21177f3839d8bb28441497279f",
+  "lock_sha256": "04b17487216f983d6ff0c8d5438bc312bf2fdc743dbab76d1c7f2d87ace4d229",
+  "params": {
+    "periods": "24h,7d",
+    "numThreads": 1,
+    "seed": 0,
+    "nLags": 5,
+    "budget": 1.0,
+    "maxBin": 255,
+    "stdDevMultiplier": 2.0
+  },
+  "inputs": {
+    "zanbil": {
+      "start_ms": 1548116700000,
+      "history": 859,
+      "step_ms": 300000,
+      "points": 288,
+      "sha256": "442ba31170c2a894fc4bd51992ca813a9c643a0585c62848a24d4438ae62aad0"
+    },
+    "elastic-apache": {
+      "start_ms": 1431857100000,
+      "history": 455,
+      "step_ms": 300000,
+      "points": 288,
+      "sha256": "a65e4c3291a9acf8340492b7cb27d14b67d6bdede254b0ead81fd223f29804be"
+    },
+    "worldcup98": {
+      "start_ms": 897429600000,
+      "history": 24,
+      "step_ms": 300000,
+      "points": 264,
+      "sha256": "01b9c4839315473a468993345e39cc275eabcb33cf28dd33dc324c877e433ed8"
+    },
+    "nasa": {
+      "start_ms": 804643200000,
+      "history": 2016,
+      "step_ms": 300000,
+      "points": 288,
+      "sha256": "43be8155bd1ab6cdce1813c729ac7742028f38a763c0a8f6050550b74afce62a"
+    },
+    "minute": {
+      "start_ms": 1735689600000,
+      "history": 10080,
+      "step_ms": 60000,
+      "points": 1440,
+      "sha256": "48e861f2ca2022194cda31bcca3e6307cc1f2c1fbe5e40dd94ca27509efec53b"
+    }
+  },
+  "repeats": 20,
+  "refreshes": 3,
+  "runner_sha256": "75d9f3e47b9347ea35dfc2bc7f8ea9d8a0b8f23fbaa06d4fed2de618f4a517d4",
+  "example_sha256": "935b480bf15379c64cf498ea1dd8806ba94ec7dd9c665e068a2181d93026c2ef"
+}

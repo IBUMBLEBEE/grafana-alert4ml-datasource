@@ -1,0 +1,15 @@
+source,mode,workers,phase,n,p50_ms,p95_ms,max_ms,trained,reused,upstream,upstream_ms_per_call,wait_ms_per_call,peak_mib
+zanbil,standard,1,cold,20,128.94,134.172,137.197,20,0,20,7.318,0.001,103.45
+zanbil,standard,1,refresh,60,31.219,45.52,46.406,0,60,60,7.337,0.001,103.45
+zanbil,standard,1,append,60,33.826,46.042,46.396,0,60,60,7.483,0.001,103.45
+zanbil,dynamic,1,cold,20,129.883,133.552,133.937,20,0,20,7.512,0.001,103.45
+zanbil,dynamic,1,refresh,60,17.741,46.15,47.705,0,60,60,7.495,0.001,103.45
+zanbil,dynamic,1,append,60,30.505,46.047,49.721,0,60,60,7.212,0.001,103.45
+zanbil,adaptive,1,cold,20,236.517,254.537,257.121,40,0,20,7.735,0.001,103.45
+zanbil,adaptive,1,refresh,60,44.72,46.114,52.289,0,120,60,7.385,0.001,103.45
+zanbil,adaptive,1,append,60,16.632,46.019,51.547,0,120,60,7.232,0.001,103.45
+zanbil,adaptive,2,cold,40,276.175,300.642,304.017,80,0,40,8.812,0.001,103.45
+zanbil,adaptive,2,refresh,120,18.469,58.172,60.08,0,240,120,8.66,0.001,103.45
+zanbil,adaptive,2,append,120,45.947,57.912,59.509,0,240,120,8.413,0.001,103.45
+zanbil,adaptive,1,steady,60,44.716,46.16,46.968,0,120,60,7.4,0.001,103.45
+zanbil,adaptive,2,steady,120,17.889,57.759,63.639,0,240,120,8.494,0.001,103.45
