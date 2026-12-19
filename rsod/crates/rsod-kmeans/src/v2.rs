@@ -1,6 +1,6 @@
 //! Opt-in strategies. Fit normalizers and distance summaries on training rows
 //! only. No cross-request mutable alert state is kept here.
-use crate::model::euclidean;
+use crate::model::center_distances;
 use crate::{FeatureVector, KmeansModel, KmeansOptions, FEATURE_WIDTH};
 use rsod_core::{DetectionReadiness, RsodError};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ pub enum Profile {
     Legacy,
     Balanced,
     Seasonal,
+    Metric,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -117,7 +118,8 @@ pub struct Calibration {
 }
 
 fn distance(model: &KmeansModel, vector: &FeatureVector) -> f64 {
-    euclidean(vector, &model.centers[0]).min(euclidean(vector, &model.centers[1]))
+    let [a, b] = center_distances(vector, &model.centers);
+    a.min(b)
 }
 
 impl Calibration {
@@ -135,14 +137,22 @@ impl Calibration {
             coverage: coverage.min(1.),
         };
         if profile != Profile::Legacy {
-            for j in 0..FEATURE_WIDTH {
-                let mean = vectors.iter().map(|x| x[j]).sum::<f64>() / vectors.len() as f64;
-                let sd = (vectors.iter().map(|x| (x[j] - mean).powi(2)).sum::<f64>()
-                    / vectors.len() as f64)
-                    .sqrt();
-                result.mean[j] = mean;
-                result.scale[j] = sd.max(1e-9);
+            // Match f64::sum's identity even for a column of negative zeros.
+            result.mean.fill(-0.);
+            let n = vectors.len() as f64;
+            for row in vectors.iter() {
+                for (sum, x) in result.mean.iter_mut().zip(row) {
+                    *sum += x;
+                }
             }
+            result.mean = result.mean.map(|x| x / n);
+            let mut variance = [0.; FEATURE_WIDTH];
+            for row in vectors.iter() {
+                for j in 0..FEATURE_WIDTH {
+                    variance[j] += (row[j] - result.mean[j]).powi(2);
+                }
+            }
+            result.scale = variance.map(|v| (v / n).sqrt().max(1e-9));
             for row in vectors {
                 *row = result.transform(row);
             }
@@ -164,8 +174,15 @@ impl Calibration {
         for x in &mut d {
             *x = (*x - self.distances[2]).abs();
         }
-        d.sort_unstable_by(f64::total_cmp);
-        self.mad = (d[d.len() / 2] + d[(d.len() - 1) / 2]) * 0.5;
+        // Only the two middle absolute deviations are needed for MAD.
+        let len = d.len();
+        let (left, upper, _) = d.select_nth_unstable_by(len / 2, f64::total_cmp);
+        let lower = if len.is_multiple_of(2) {
+            *left.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
+        } else {
+            *upper
+        };
+        self.mad = (*upper + lower) * 0.5;
     }
 
     fn percentile(&self, d: f64) -> f64 {
@@ -397,6 +414,45 @@ mod tests {
     }
 
     #[test]
+    fn row_wise_calibration_matches_column_sums_and_sorted_mad() {
+        for len in [2, 3, 25, 72, 359, 360] {
+            let mut rows: Vec<_> = (0..len)
+                .map(|i| {
+                    let x = (i % 27) as f64 / 3.;
+                    [x, -x, x * x, 1., -0., (i % 5) as f64]
+                })
+                .collect();
+            let means: FeatureVector =
+                std::array::from_fn(|j| rows.iter().map(|r| r[j]).sum::<f64>() / len as f64);
+            let scales: FeatureVector = std::array::from_fn(|j| {
+                (rows.iter().map(|r| (r[j] - means[j]).powi(2)).sum::<f64>() / len as f64)
+                    .sqrt()
+                    .max(1e-9)
+            });
+            let mut c = Calibration::normalize(&mut rows, 1., Profile::Balanced);
+            assert_eq!(c.mean.map(f64::to_bits), means.map(f64::to_bits));
+            assert_eq!(c.scale, scales);
+            let model = KmeansModel::train(&rows, 0, 60, 42, 10).unwrap();
+            c.fit(&model, &rows);
+            let mut deviations: Vec<_> = rows
+                .iter()
+                .map(|x| {
+                    let [a, b] = model
+                        .centers
+                        .map(|center| crate::model::euclidean(x, &center));
+                    assert_eq!(center_distances(x, &model.centers), [a, b]);
+                    (a.min(b) - c.distances[2]).abs()
+                })
+                .collect();
+            deviations.sort_unstable_by(f64::total_cmp);
+            assert_eq!(
+                c.mad,
+                (deviations[len / 2] + deviations[(len - 1) / 2]) * 0.5
+            );
+        }
+    }
+
+    #[test]
     fn flat_training_is_stable_and_new_levels_score_high() {
         let mut vectors = vec![[3.; 6]; 100];
         let mut c = Calibration::normalize(&mut vectors, 1., Profile::Balanced);
@@ -412,8 +468,9 @@ mod tests {
     fn seasonal_features_use_exact_prior_day_and_no_future_points() {
         let times: Vec<_> = (0..60).map(|i| i as f64 * 3600.).collect();
         let mut values: Vec<_> = (0..60).map(|i| i as f64).collect();
-        let build =
-            |v: &[f64]| crate::features::profiled(&times, v, 3600000, Profile::Seasonal).unwrap();
+        let build = |v: &[f64]| {
+            crate::features::profiled(&times, v, 3600000, Profile::Seasonal, None).unwrap()
+        };
         let a = build(&values);
         assert!(a[..24].iter().all(Option::is_none));
         assert_eq!(a[24].as_ref().unwrap().values[5], 24.);

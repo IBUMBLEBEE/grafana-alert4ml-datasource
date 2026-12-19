@@ -169,6 +169,9 @@ pub fn encode() -> prometheus::Result<Vec<u8>> {
     let families: Vec<_> = collectors
         .into_iter()
         .flat_map(Collector::collect)
+        // Before the first detection there are no algorithm/state pairs.
+        // TextEncoder rejects an empty family and would hide all counters.
+        .filter(|family| !family.get_metric().is_empty())
         .collect();
     let mut output = Vec::new();
     TextEncoder::new().encode(&families, &mut output)?;
@@ -181,6 +184,7 @@ mod tests {
 
     #[test]
     fn exports_cumulative_metrics_with_fixed_labels() {
+        assert!(encode().is_ok());
         let before = QUERY.get_sample_count();
         QUERY.observe(0.023);
         cache_lookup("partial");

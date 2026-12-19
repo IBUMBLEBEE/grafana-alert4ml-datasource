@@ -1,6 +1,6 @@
 # vendored grafana-plugin-sdk 0.5.0
 
-A local copy of the crates.io package `grafana-plugin-sdk = "0.5.0"` with local fixes for frame deserialization and plugin shutdown.
+A local copy of the crates.io package `grafana-plugin-sdk = "0.5.0"` with local fixes for frame deserialization, plugin shutdown and loopback query latency.
 
 ## Why vendored
 
@@ -36,8 +36,15 @@ before waiting for the plugin process to exit. The controller in
 `src/backend/controller.rs` acknowledges the empty request and signals tonic
 to drain the server. The optional debug TCP shutdown handler remains available.
 
+## Loopback query latency
+
+The custom listener in `src/backend/mod.rs` sets `TCP_NODELAY` on each accepted
+socket. Small gRPC responses could otherwise wait for a delayed ACK between
+HTTP/2 frames. When upgrading the SDK, check the local Grafana query latency
+distribution and the [K-means storage comparison](../../../docs/kmeans-storage-performance.md).
+
 ## When to remove
 
-Once an upstream release supports both fixes, delete this directory and
+Once an upstream release supports these fixes, delete this directory and
 the `[patch.crates-io]` section in `rsod/Cargo.toml`, and restore
 `grafana-plugin-sdk = "<new version>"`.

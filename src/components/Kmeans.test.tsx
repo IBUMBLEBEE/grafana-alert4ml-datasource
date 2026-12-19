@@ -10,7 +10,23 @@ jest.mock('@grafana/ui', () => ({
   ),
   Input: 'input',
   Button: 'button',
-  Combobox: () => null,
+  Combobox: ({
+    options,
+    onChange,
+    value,
+  }: {
+    options: Array<{ value: string; label: string }>;
+    onChange: (option: { value: string }) => void;
+    value: string;
+  }) => (
+    <select value={value} onChange={(event) => onChange({ value: event.target.value })}>
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  ),
 }));
 
 it('keeps sparse counts off on saved queries and offers them only for Balanced', () => {
@@ -47,4 +63,20 @@ it('requires an explicit action for the short-history preset and can restore leg
   fireEvent.click(screen.getByText('Reset K-means defaults'));
   expect(changed.mock.calls[1][0].maxModels).toBe(18);
   expect(changed.mock.calls[1][0].v2).toBeUndefined();
+});
+
+it('selects per-metric features without changing votes, readiness or the training schedule', () => {
+  const changed = jest.fn();
+  const params = { maxModels: 6, v2: { quorumPercent: 80, confirmPoints: 2, windowPoints: 3 } };
+  const { rerender } = render(<Kmeans params={params} onParamsChange={changed} />);
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByText('Per metric (auto)').closest('select')!, { target: { value: 'metric' } });
+  const selected = changed.mock.calls[0][0];
+  expect(selected).toMatchObject({
+    maxModels: 6,
+    v2: { ...params.v2, profile: 'metric', partialReady: false, noiseFilter: false },
+  });
+  rerender(<Kmeans params={selected} onParamsChange={changed} />);
+  expect(screen.queryByLabelText('Sparse request counts')).toBeNull();
+  expect(screen.getByText(/Avoid cumulative counters/)).toBeTruthy();
 });

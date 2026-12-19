@@ -260,6 +260,28 @@ def report(path, summary, annotated, choices, errors):
     lines.extend(
         [
             "",
+            "## K-means 逐指标对照",
+            "",
+            "全时段配对注入，单模型、阈值 99、逐点判定。相同原始序列的告警点和告警段只计一次。",
+            "",
+            "| 数据源 | 指标 | 配置 | 新增命中 / 注入 | 原始告警点 | 原始告警段 |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+    )
+    comparisons = defaultdict(list)
+    for r in summary:
+        window = "6h" if r["source"] == "worldcup98" else "24h"
+        if r["split"] == "all" and r["config"] in (f"balanced-{window}-99", f"metric-{window}-99"):
+            comparisons[r["source"], r["metric"], r["config"]].append(r)
+    for (source, metric, config), rows in comparisons.items():
+        hits = sum(r["hits"] for r in rows)
+        events = sum(r["events"] for r in rows)
+        lines.append(
+            f"| {source} | {metric} | {config} | {hits}/{events} | {rows[0]['alert_points']} | {rows[0]['episodes']} |"
+        )
+    lines.extend(
+        [
+            "",
             "## 稀疏流量对照",
             "",
             "Apache 请求量，每个点增加 100 次请求，持续 30 分钟。下表使用全部可比较窗口。",

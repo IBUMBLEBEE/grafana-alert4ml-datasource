@@ -1,4 +1,4 @@
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, Config, NoTls, Statement};
 use rsod_core::{ErrorKind, ExternalResultExt, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::time::Duration;
@@ -12,14 +12,23 @@ pub(crate) enum Operation {
 
 pub(crate) type Output = Option<Vec<u8>>;
 
+// Statements belong to the worker's connection. Reconnects rebuild all
+// handles together, so the query path only binds parameters and executes.
+pub(crate) struct PgSession {
+    client: Client,
+    load: Statement,
+    save: Statement,
+    delete: Statement,
+}
+
 pub(crate) enum Database {
     Sqlite(Connection),
-    Postgres(Client),
+    Postgres(PgSession),
 }
 
 impl Database {
     pub fn is_closed(&self) -> bool {
-        matches!(self, Self::Postgres(client) if client.is_closed())
+        matches!(self, Self::Postgres(session) if session.client.is_closed())
     }
 
     pub fn connect(config: Option<&Config>) -> Result<Self> {
@@ -53,7 +62,25 @@ impl Database {
              COMMIT;",
         )
         .classify(ErrorKind::Storage, "initialize PostgreSQL models")?;
-        Ok(Self::Postgres(db))
+        let load = db.prepare(
+            "SELECT artifacts FROM models WHERE uuid=$1 AND octet_length(artifacts)<=$2::bigint",
+        ).classify(ErrorKind::Storage, "prepare PostgreSQL model read")?;
+        let save = db
+            .prepare(
+                "INSERT INTO models (uuid, artifacts) VALUES ($1, $2)
+             ON CONFLICT (uuid) DO UPDATE SET artifacts=EXCLUDED.artifacts,
+             updated_at=EXTRACT(EPOCH FROM NOW())::BIGINT",
+            )
+            .classify(ErrorKind::Storage, "prepare PostgreSQL model write")?;
+        let delete = db
+            .prepare("DELETE FROM models WHERE uuid=$1")
+            .classify(ErrorKind::Storage, "prepare PostgreSQL model delete")?;
+        Ok(Self::Postgres(PgSession {
+            client: db,
+            load,
+            save,
+            delete,
+        }))
     }
 
     pub fn run(&mut self, key: &str, op: Operation) -> Result<Output> {
@@ -99,28 +126,27 @@ impl Database {
             }
             Self::Postgres(db) => match op {
                 Operation::Check => {
-                    db.simple_query("SELECT 1")
+                    db.client
+                        .simple_query("SELECT 1")
                         .classify(ErrorKind::Storage, "ping PostgreSQL")?;
                 }
                 Operation::Load(limit) => {
-                    return db.query_opt(
-                        "SELECT artifacts FROM models WHERE uuid=$1 AND octet_length(artifacts)<=$2::bigint",
-                        &[&key, &(limit as i64)],
-                    ).classify(ErrorKind::Storage, "read PostgreSQL model")?
-                        .map(|row| row.try_get(0)).transpose()
+                    return db
+                        .client
+                        .query_opt(&db.load, &[&key, &(limit as i64)])
+                        .classify(ErrorKind::Storage, "read PostgreSQL model")?
+                        .map(|row| row.try_get(0))
+                        .transpose()
                         .classify(ErrorKind::Storage, "decode PostgreSQL model");
                 }
                 Operation::Save(bytes) => {
-                    db.execute(
-                        "INSERT INTO models (uuid, artifacts) VALUES ($1, $2)
-                         ON CONFLICT (uuid) DO UPDATE SET artifacts=EXCLUDED.artifacts,
-                         updated_at=EXTRACT(EPOCH FROM NOW())::BIGINT",
-                        &[&key, &bytes],
-                    )
-                    .classify(ErrorKind::Storage, "write PostgreSQL model")?;
+                    db.client
+                        .execute(&db.save, &[&key, &bytes])
+                        .classify(ErrorKind::Storage, "write PostgreSQL model")?;
                 }
                 Operation::Delete => {
-                    db.execute("DELETE FROM models WHERE uuid=$1", &[&key])
+                    db.client
+                        .execute(&db.delete, &[&key])
                         .classify(ErrorKind::Storage, "delete PostgreSQL model")?;
                 }
             },

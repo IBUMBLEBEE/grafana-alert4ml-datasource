@@ -23,6 +23,10 @@ pub struct Archive {
 }
 
 impl Archive {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
     pub fn find(&self, id: &Fingerprint) -> Option<&KmeansModel> {
         self.models
             .iter()

@@ -17,20 +17,8 @@ impl SparseCounts {
         window: i64,
         step_ms: i64,
     ) -> Option<Self> {
-        let end = history.timestamps.partition_point(|t| *t < anchor as f64);
-        let start = history.timestamps[..end]
-            .partition_point(|t| *t < anchor.saturating_sub(window) as f64);
-        let times = &history.timestamps[start..end];
-        let values = &history.values[start..end];
-        let step = step_ms as f64 / 1000.;
-        // Require a complete grid. Never treat missing data as zero.
-        if values.len() < 48
-            || values.len() != (window as f64 / step).ceil() as usize
-            || !times.iter().all(|t| t.is_finite())
-            || times
-                .windows(2)
-                .any(|w| ((w[1] - w[0]) - step).abs() > (step * 0.001).max(0.001))
-            || !values.iter().copied().all(count)
+        let values = crate::metric::complete_window(history, anchor, window, step_ms)?;
+        if !values.iter().copied().all(count)
             || values.iter().filter(|&&x| x == 0.).count() * 5 < values.len() * 4
         {
             return None;

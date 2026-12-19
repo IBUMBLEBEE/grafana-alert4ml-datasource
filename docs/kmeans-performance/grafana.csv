@@ -1,0 +1,7 @@
+phase,samples,quantile,sqlite_ms,postgres_ms,overhead_pct
+cold,300,p50,13.4460,14.2451,5.94
+cold,300,p95,15.9568,16.9115,5.98
+refresh,300,p50,7.9551,7.9565,0.02
+refresh,300,p95,9.5504,9.7513,2.10
+roll,300,p50,13.2950,13.8588,4.24
+roll,300,p95,15.5995,16.6637,6.82

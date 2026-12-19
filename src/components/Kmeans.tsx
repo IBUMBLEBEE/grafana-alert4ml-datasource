@@ -143,11 +143,19 @@ export const Kmeans: React.FC<Props> = ({ params, onParamsChange }) => {
               options={[
                 { value: 'legacy', label: 'Differences' },
                 { value: 'balanced', label: 'Balanced' },
+                { value: 'metric', label: 'Per metric (auto)' },
                 { value: 'seasonal', label: 'Seasonal (24 h)' },
               ]}
               onChange={({ value }) => updateV2({ profile: value, ...(value === 'legacy' ? { cusumLimit: 0 } : {}) })}
             />
           </InlineField>
+          {v2.profile === 'metric' && (
+            <div>
+              Uses Balanced features unless the latest training window has at least 48 points and no gaps. Nonnegative
+              integers are treated as interval counts. Sparse counts need two or three elevated samples. Avoid
+              cumulative counters and binary status signals.
+            </div>
+          )}
           <InlineField
             label="Distance scoring"
             tooltip="Adaptive uses MAD for fewer than 100 sampled vectors and percentile scoring otherwise."

@@ -56,10 +56,51 @@ python3 scripts/mock-metrics/grafana_replay.py --install --compare artifacts/htt
 
 - Zanbil 和世界杯请求量分别注入归零、下降 80%、变为三倍、单点三倍尖峰、逐步下降至一半、上移 40% 和持平。Apache 稀疏请求量及三个来源的 5xx 计数分别加 100。5xx 只修改该指标。所有场景从每小时第 10 分钟开始，尖峰持续一个点，其他场景持续六个点。未改变输入的场景跳过。另测缺失数据，要求对应判定无效，单独检查注入前信号保持一致。
 - `raw_hits` 统计注入期间至少有一次报警的事件。`hits` 要求至少一个时间点在注入后报警且原始对照未报警。原始告警小时数和告警点数反映负担。原始日志没有事故标签，无法直接认定误报。
-- 配置名由策略、训练窗口和阈值组成。比较 Legacy、Balanced 单点、Balanced 三点中两点确认和在此基础上启用稀疏计数四组。阈值 95、99，训练窗 6、24 小时。世界杯只有一天，使用 6 小时。各配置仅比较共同可用的完整小时。报告中的固定开关对照使用 99 阈值，独立于自动选参。
+- 配置名由策略、训练窗口和阈值组成。比较 Legacy、Balanced 单点、Balanced 三点中两点确认、在此基础上启用稀疏计数及逐指标单点五组。阈值 95、99，训练窗 6、24 小时。世界杯只有一天，使用 6 小时。各配置仅比较共同可用的完整小时。报告中的固定开关对照使用 99 阈值，独立于自动选参。
 - 前 2/3 时段以 Legacy 99 的原始告警小时数为预算，优先选取覆盖完整且预算内各类平均检出率最高的配置。平分时优先告警小时更少、首个点检出更多、保留参考配置或无需额外稀疏处理的方案。最后 1/3 只用于验证，参数不会写回 Grafana。历史逐小时更新，窗口重叠，事件不能当作独立样本。相关性至少需要两个周期，数据不足或方差为零时留空。
 - 有标签的 NYC Taxi 测试段共 607 个半小时点，只有一个连续异常事件。K-means、Dynamics 和 Forecast 用各自固定参数对同一段评分。按点统计只使用有标签且有判定的点，事件命中要求异常段内至少一次报警。误报次数只统计在已确认正常点开始的报警段，按有效标注时长折算每天次数。不能用一个事件选出通用最佳模型。
 - 首报从事件开始算到首个命中区间结束。恢复从事件结束算到首个无告警区间结束。只对命中且能观察到恢复的数据统计恢复时间，需结合 `recovered` 查看。时间不含 Grafana Pending、通知路由与投递延迟。
+
+## 逐指标对照
+
+在编辑器点击 **Apply 24h Balanced**，设置 5 分钟检测步长，复制查询后只把 **Feature profile** 改为 **Per metric (auto)**。世界杯数据较短，两组都改为 6 小时训练窗。保留单模型、每小时重训、阈值 99、单点确认和关闭误报过滤。运行本页的评估命令，在报告的“K-means 逐指标对照”查看结果，逐场景数据见 `injections.csv`。
+
+| 原始数据 | 指标 | 新增命中 / 注入，Balanced → 逐指标 | 原始告警点 | 原始告警段 |
+| --- | --- | ---: | ---: | ---: |
+| Zanbil | 请求量 | 475 → 530 / 609 | 38 → 26 | 17 → 20 |
+| Zanbil | 5xx | 84 → 85 / 87 | 75 → 72 | 27 → 23 |
+| World Cup 98 | 请求量 | 95 → 100 / 119 | 51 → 47 | 12 → 11 |
+| World Cup 98 | 5xx | 16 → 17 / 17 | 25 → 11 | 5 → 7 |
+| Apache | 请求量 | 36 → 58 / 58 | 6 → 0 | 6 → 0 |
+| Apache | 5xx | 57 → 58 / 58 | 12 → 0 | 2 → 0 |
+
+948 次注入中新增命中从 763 次增至 848 次。3,888 个原始点中告警点从 207 个降至 156 个，告警段从 69 段降至 61 段。Zanbil 请求量和世界杯 5xx 的告警段反而增加。原始日志没有事故标签，不能把告警点当成误报点。
+
+只计命中事件，平均首报从 6.64 分钟变为 7.15 分钟，P95 均为 15 分钟。首个采样桶内命中从 630 次降至 593 次。稀疏序列使用连续计数，Apache 5xx 平均首报从 5.18 分钟变为 10 分钟。按时间取最后 1/3 的相同窗口，新增命中从 273/320 变为 290/320，原始告警点从 120 个降至 67 个。窗口参与过开发，不能视作独立验证。18 模型的标注序列对照见 [K-means V2](kmeans-v2.md#逐指标回放)。
+
+### 在其他请求量上复测
+
+可用自己的五分钟请求量 CSV 对照 `balanced-24h-99` 和 `metric-24h-99`。首行须为 `timestamp_ms,value` 或 `timestamp_ms,requests`。时间戳严格递增并对齐五分钟，第二列为非负区间计数。跳过历史、特征上下文或当前小时有缺口的窗口。下方命令从仓库根目录运行，输出逐小时 JSONL 和每类故障的新增命中数。
+
+```bash
+input="$HOME/Downloads/alert4ml-nasa-replay/data/nasa-requests-5m.csv"
+mkdir -p artifacts/http-eval
+(cd rsod && cargo run --locked -p rsod-backend --example http_eval -- \
+  ../artifacts/http-eval/external.jsonl --kmeans-requests "$input")
+PYTHONPATH=scripts/quality python3 - <<'PY'
+import json
+from metrics import paired
+with open("artifacts/http-eval/external.jsonl") as f:
+    rows = list(map(json.loads, f))
+for config in sorted({r["config"] for r in rows}):
+    trials = [r for r in rows if r["config"] == config]
+    print(config, "原始告警点", sum(r["control"].count(1) for r in trials))
+    for r in paired(trials):
+        print(r["kind"], r["hits"], "/", r["events"])
+PY
+```
+
+固定策略后，另用本地 NASA 请求量复测 1,106 个完整小时。7,742 次注入的新增命中从 5,137 次增至 5,762 次，原始告警点从 330 个降至 268 个。下降 80% 的命中从 609 次升至 1,062 次，单点三倍尖峰从 817 次升至 979 次。**缓慢下降的命中从 151 次降到 112 次**，上移 40% 从 338 次降到 336 次。侧重缓慢漂移的指标建议保留 Balanced 对照。NASA 文件未随仓库提供，也不参与 CI 基线。
 
 ## Forecast 误报与持续告警回归
 

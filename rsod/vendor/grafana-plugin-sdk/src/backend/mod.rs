@@ -130,7 +130,7 @@ use std::{
 };
 
 use chrono::prelude::*;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryStreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use serde_with::{serde_as, DisplayFromStr};
@@ -542,9 +542,15 @@ where
                 controller.shutdown().await;
             }
         };
-        router
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-            .await?;
+        // A custom incoming stream bypasses tonic's TCP socket setup.
+        // Send small HTTP/2 frames without waiting for a delayed ACK.
+        let incoming = TcpListenerStream::new(listener).map_ok(|socket| {
+            if let Err(error) = socket.set_nodelay(true) {
+                tracing::warn!(%error, "could not set TCP_NODELAY on plugin socket");
+            }
+            socket
+        });
+        router.serve_with_incoming_shutdown(incoming, shutdown).await?;
         Ok(())
     }
 }

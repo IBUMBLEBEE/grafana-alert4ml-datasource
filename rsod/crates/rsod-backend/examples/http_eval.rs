@@ -36,8 +36,13 @@ fn parameters(profile: &str, hours: usize, threshold: u8) -> Value {
         "minTrainVectors":20, "maxTrainVectors":1440, "maxModels":1,
         "minModelsForAlert":1, "seed":42, "persistModel":false, "anomalyThreshold":threshold});
     if profile != "legacy" {
-        let multi = profile != "balanced";
-        p["v2"] = json!({"profile":"balanced","scoring":"percentile","noiseFilter":false,
+        let multi = matches!(profile, "two_of_three" | "sparse");
+        let features = if profile == "metric" {
+            "metric"
+        } else {
+            "balanced"
+        };
+        p["v2"] = json!({"profile":features,"scoring":"percentile","noiseFilter":false,
             "sparseCounts":profile=="sparse", "confirmPoints":if multi {2} else {1},
             "windowPoints":if multi {3} else {1}});
     }
@@ -66,10 +71,16 @@ fn inject(original: &[f64], kind: &str, start: usize) -> (Vec<f64>, usize) {
 }
 
 fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
-    assert_eq!(
-        data.lines().next(),
-        Some("timestamp_ms,requests,bytes,4xx,5xx")
-    );
+    let external = source == "external";
+    let header = data.lines().next();
+    if external {
+        assert!(matches!(
+            header,
+            Some("timestamp_ms,value" | "timestamp_ms,requests")
+        ));
+    } else {
+        assert_eq!(header, Some("timestamp_ms,requests,bytes,4xx,5xx"));
+    }
     let (times, values): (Vec<f64>, Vec<f64>) = data
         .lines()
         .skip(1)
@@ -83,7 +94,12 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
             )
         })
         .unzip();
-    assert!(times.windows(2).all(|pair| pair[1] - pair[0] == 300.));
+    assert!(values.iter().all(|v| v.is_finite() && *v >= 0.));
+    assert!(times.windows(2).all(|pair| if external {
+        pair[1] > pair[0]
+    } else {
+        pair[1] - pair[0] == 300.
+    }));
     let cases: &[&str] = if errors {
         &["5xx"]
     } else if source == "elastic-apache" {
@@ -97,16 +113,28 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
         forecast_replay(out, source, &times, &values, "adaptive");
     }
     let metric = if errors { "5xx" } else { "requests" };
+    let mut trials = 0;
     for hours in [6, 24] {
-        for profile in ["legacy", "balanced", "two_of_three", "sparse"] {
+        for profile in ["legacy", "balanced", "two_of_three", "sparse", "metric"] {
             for threshold in [99, 95] {
+                if external
+                    && !(hours == 24 && threshold == 99 && matches!(profile, "balanced" | "metric"))
+                {
+                    continue;
+                }
                 let params = parameters(profile, hours, threshold);
                 let config = format!("{profile}-{hours}h-{threshold}");
-                for i in hours * 12 + 8..=values.len() - 12 {
+                for i in hours * 12 + 8..=values.len().saturating_sub(12) {
                     if times[i] as i64 % 3600 != 0 {
                         continue;
                     }
                     let start = i - hours * 12 - 8;
+                    // On a strictly increasing five-minute grid an elapsed
+                    // span longer than the row count implies a missing bin.
+                    if times[i + 11] - times[start] != (i + 11 - start) as f64 * 300. {
+                        continue;
+                    }
+                    trials += 1;
                     let original = &values[i..i + 12];
                     let detect = |v: &[f64]| {
                         score(
@@ -150,6 +178,7 @@ fn replay(out: &mut impl Write, source: &str, data: &str, errors: bool) {
             }
         }
     }
+    assert!(trials > 0, "no complete evaluation hours");
 }
 
 // Train at each UTC day boundary. Replay each intervention with the original
@@ -330,6 +359,15 @@ fn main() {
     let file = std::fs::File::create(std::env::args().nth(1).expect("output JSONL path")).unwrap();
     let mut out = BufWriter::new(file);
     if let Some(action) = std::env::args().nth(2) {
+        if action == "--kmeans-requests" {
+            let path = std::env::args()
+                .nth(3)
+                .expect("five-minute request CSV path");
+            let data = std::fs::read_to_string(path).unwrap();
+            replay(&mut out, "external", &data, false);
+            out.flush().unwrap();
+            return;
+        }
         let modes: &[&str] = match action.as_str() {
             "--forecast-pairs" => &["adaptive", "conformal"],
             "--forecast-filters" => &["adaptive", "tuned", "confirmed"],

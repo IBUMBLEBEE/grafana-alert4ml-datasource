@@ -142,7 +142,8 @@ fn initialize_centers(vectors: &[FeatureVector], seed: u64) -> [FeatureVector; 2
 }
 
 fn nearest_center(vector: &FeatureVector, centers: &[FeatureVector; 2]) -> usize {
-    if euclidean(vector, &centers[0]) <= euclidean(vector, &centers[1]) {
+    let [a, b] = center_distances(vector, centers);
+    if a <= b {
         0
     } else {
         1
@@ -161,7 +162,20 @@ fn farthest_vector(vectors: &[FeatureVector], center: &FeatureVector) -> Feature
 }
 
 fn mean_center_distance(vector: &FeatureVector, centers: &[FeatureVector; 2]) -> f64 {
-    (euclidean(vector, &centers[0]) + euclidean(vector, &centers[1])) / 2.0
+    let [a, b] = center_distances(vector, centers);
+    (a + b) / 2.0
+}
+
+// Accumulate both distances side by side. Keep the original summation
+// order and both square roots, including ties caused by rounding.
+#[inline]
+pub(crate) fn center_distances(vector: &FeatureVector, centers: &[FeatureVector; 2]) -> [f64; 2] {
+    let mut sums = [0.; 2];
+    for (i, &x) in vector.iter().enumerate() {
+        sums[0] += (x - centers[0][i]).powi(2);
+        sums[1] += (x - centers[1][i]).powi(2);
+    }
+    sums.map(f64::sqrt)
 }
 
 pub(crate) fn euclidean(a: &FeatureVector, b: &FeatureVector) -> f64 {

@@ -2,6 +2,7 @@ mod config;
 mod engine;
 mod ensemble;
 mod features;
+mod metric;
 mod model;
 mod noise;
 mod sparse;

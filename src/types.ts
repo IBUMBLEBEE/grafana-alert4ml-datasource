@@ -104,7 +104,7 @@ export const DETECT_INTERVAL_OPTIONS: Array<SelectableValue<number>> = [
 ];
 
 export interface KmeansV2Params {
-  profile: 'legacy' | 'balanced' | 'seasonal';
+  profile: 'legacy' | 'balanced' | 'seasonal' | 'metric';
   scoring: 'legacy' | 'percentile' | 'mad' | 'adaptive';
   vote: 'unanimous' | 'majority' | 'quorum' | 'percentile' | 'weighted';
   quorumPercent: number;

@@ -53,6 +53,9 @@ examples
 !/rsod/crates/rsod-backend/examples/http_eval.rs
 !/rsod/crates/rsod-backend/examples/forecast_perf.rs
 !/rsod/crates/rsod-backend/examples/forecast_quality.rs
+!/rsod/crates/rsod-kmeans/examples/
+/rsod/crates/rsod-kmeans/examples/*
+!/rsod/crates/rsod-kmeans/examples/kmeans_perf.rs
 *.so
 build_target
 *.local

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::config::{KmeansOptions, FEATURE_CONTEXT_POINTS};
 use crate::ensemble::KmeansEnsemble;
 use crate::features::{profiled, FeaturePoint, FeatureVector};
+use crate::metric::{self, MetricKind};
 use crate::model::KmeansModel;
 use crate::storage::{Archive, Fingerprint};
 
@@ -133,29 +134,31 @@ fn hash_column(hash: &mut blake3::Hasher, column: &[f64]) {
     }
 }
 
+// A complete local grid has one feature at every index after the context.
+// Use a conservative bound so even squared deviations cannot overflow.
+// Seasonal features can be missing or depend on values outside the window.
+fn complete_local_grid(times: &[f64], values: &[f64], interval_ms: i64) -> bool {
+    let step = interval_ms as f64 / 1000.;
+    times.len() > FEATURE_CONTEXT_POINTS
+        && interval_ms > 0
+        && times.windows(2).all(|p| p[1] - p[0] == step)
+        && values.iter().all(|x| x.abs() <= 1e100)
+}
+
 fn window_hash(
     base: &blake3::Hasher,
-    profile: crate::Profile,
     end: i64,
-    points: &[&FeaturePoint],
     times: &[f64],
     values: &[f64],
+    seasonal: &[&FeaturePoint],
 ) -> Fingerprint {
     let mut hash = base.clone();
     hash.update(&end.to_le_bytes());
-    // Cover original observations as well as the eight causal samples
-    // preceding the first usable feature. Never hash an unrelated future row.
-    let first = points[0].source_index - FEATURE_CONTEXT_POINTS;
-    let last = points[points.len() - 1].source_index;
-    hash_column(&mut hash, &times[first..=last]);
-    hash_column(&mut hash, &values[first..=last]);
-    // Local features are deterministic functions of the two columns above.
-    // Only seasonal differences reach outside this time span.
-    if profile == crate::Profile::Seasonal {
-        for point in points {
-            hash.update(&point.timestamp.to_le_bytes());
-            hash.update(&point.values[5].to_le_bytes());
-        }
+    hash_column(&mut hash, times);
+    hash_column(&mut hash, values);
+    for point in seasonal {
+        hash.update(&point.timestamp.to_le_bytes());
+        hash.update(&point.values[5].to_le_bytes());
     }
     *hash.finalize().as_bytes()
 }
@@ -237,6 +240,7 @@ fn train_ensemble(
 }
 
 struct Fit {
+    metric: Option<MetricKind>,
     ensemble: KmeansEnsemble,
     input: Fingerprint,
     ids: Vec<Fingerprint>,
@@ -258,7 +262,23 @@ fn fit_windows(
     if history_timestamps.len() != history_values.len() {
         return Err(RsodError::Validation("K-means history lengths differ"));
     }
-    let base = training_hash(options, interval_ms);
+    let metric = if options.profile() == crate::Profile::Metric {
+        metric::complete_window(
+            rsod_core::TimeSeriesInput::new(history_timestamps, history_values),
+            anchor,
+            options.train_window_secs,
+            interval_ms,
+        )
+        .and_then(MetricKind::select)
+    } else {
+        None
+    };
+    let mut base = training_hash(options, interval_ms);
+    if options.profile() == crate::Profile::Metric {
+        // A new latest window can change the features even for an unchanged
+        // older window. Include the resolved transform in both cache keys.
+        base.update(&[metric.map_or(0, |kind| kind as u8)]);
+    }
     let mut all = base.clone();
     all.update(&options.retrain_every_secs.to_le_bytes());
     all.update(&(options.max_models as u64).to_le_bytes());
@@ -267,6 +287,7 @@ fn fit_windows(
     let input = *all.finalize().as_bytes();
     if let Some((ids, models)) = archive.exact(anchor, input) {
         return Ok(Fit {
+            metric,
             input,
             ids,
             trained: 0,
@@ -277,13 +298,30 @@ fn fit_windows(
             },
         });
     }
-    let features = profiled(
-        history_timestamps,
-        history_values,
-        interval_ms,
-        options.profile(),
-    )?;
-    let index = TrainingIndex::new(&features);
+    // On a slide, check the original columns against the cached windows
+    // before transforming them. Keep the shared index for cold starts,
+    // heavily overlapping windows, gaps and seasonal counterparts.
+    let profile = options.profile();
+    let defer = !archive.is_empty()
+        && profile != crate::Profile::Seasonal
+        && options.retrain_every_secs >= options.train_window_secs / 2
+        && complete_local_grid(history_timestamps, history_values, interval_ms);
+    let features = if defer {
+        None
+    } else {
+        Some(profiled(
+            history_timestamps,
+            history_values,
+            interval_ms,
+            profile,
+            metric,
+        )?)
+    };
+    let index = features.as_deref().map(TrainingIndex::new);
+    let earliest = index.as_ref().map_or_else(
+        || history_timestamps[FEATURE_CONTEXT_POINTS].floor() as i64,
+        |idx| idx.earliest,
+    );
     let mut vectors = Vec::new();
     let mut models = Vec::new();
     let mut ids = Vec::new();
@@ -299,12 +337,29 @@ fn fit_windows(
         else {
             break;
         };
-        if window_end <= index.earliest {
+        if window_end <= earliest {
             break;
         }
         let window_start = window_end.saturating_sub(options.train_window_secs);
-        let points = index.window(window_start, window_end);
-        let coverage = points.len() as f64 / expected_vectors as f64;
+        let points = index
+            .as_ref()
+            .map(|idx| idx.window(window_start, window_end));
+        // Include the eight causal observations before the first vector
+        // in both the cache key and the input for any deferred transform.
+        let (span, count) = if let Some(rows) = &points {
+            let Some(first) = rows.first() else { continue };
+            let last = rows[rows.len() - 1].source_index;
+            (
+                first.source_index - FEATURE_CONTEXT_POINTS..last + 1,
+                rows.len(),
+            )
+        } else {
+            let times = &history_timestamps[FEATURE_CONTEXT_POINTS..];
+            let lo = times.partition_point(|t| (t.floor() as i64) < window_start);
+            let hi = times.partition_point(|t| (t.floor() as i64) < window_end);
+            (lo..hi + FEATURE_CONTEXT_POINTS, hi - lo)
+        };
+        let coverage = count as f64 / expected_vectors as f64;
         // `min_train_vectors` is tuned for the default one-minute grid. A
         // complete six-hour window contains only 72 vectors at 5m and 24 at
         // 15m, so requiring the absolute default of 120 would keep every
@@ -314,24 +369,31 @@ fn fit_windows(
         let coverage_vector_target =
             ((expected_vectors as f64 * MIN_TRAIN_COVERAGE).ceil() as usize).max(2);
         let required_vectors = options.min_train_vectors.min(coverage_vector_target);
-        if points.len() < required_vectors || coverage < MIN_TRAIN_COVERAGE {
+        if count < required_vectors || coverage < MIN_TRAIN_COVERAGE {
             continue;
         }
-        let id = window_hash(
-            &base,
-            options.profile(),
-            window_end,
-            &points,
-            history_timestamps,
-            history_values,
-        );
+        let times = &history_timestamps[span.clone()];
+        let values = &history_values[span];
+        let seasonal = if profile == crate::Profile::Seasonal {
+            points.as_deref().unwrap()
+        } else {
+            &[]
+        };
+        let id = window_hash(&base, window_end, times, values, seasonal);
         ids.push(id);
         if let Some(model) = archive.find(&id) {
             models.push(model.clone());
             continue;
         }
         trained += 1;
-        deterministic_sample(&points, options.max_train_vectors, &mut vectors);
+        if let Some(rows) = points {
+            deterministic_sample(&rows, options.max_train_vectors, &mut vectors);
+        } else {
+            let rows = profiled(times, values, interval_ms, profile, metric)?;
+            let valid: Vec<_> = rows.iter().flatten().collect();
+            debug_assert_eq!(valid.len(), count);
+            deterministic_sample(&valid, options.max_train_vectors, &mut vectors);
+        }
         let calibration = options
             .v2
             .as_ref()
@@ -356,6 +418,7 @@ fn fit_windows(
         models.push(model);
     }
     Ok(Fit {
+        metric,
         input,
         ids,
         trained,
@@ -467,7 +530,14 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         .v2
         .as_ref()
         .is_some_and(|o| o.noise_filter && o.profile != crate::Profile::Legacy)
+        // Sparse features use pair counts, not raw levels.
+        && fit.metric != Some(MetricKind::Sparse)
         && req.interval_ms <= 3_600_000;
+    let short_window = (options.profile() == crate::Profile::Metric)
+        .then(|| {
+            (options.train_window_secs as u64 * 1000).div_ceil(req.interval_ms as u64) as usize
+        })
+        .filter(|&points| points < metric::MIN_POINTS);
     let feature_start = context_start;
     if filter_enabled {
         let start = req.history.timestamps[..history_end]
@@ -485,6 +555,7 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
         &values[skip..],
         req.interval_ms,
         options.profile(),
+        fit.metric,
     )?;
     let sparse = if options
         .v2
@@ -502,7 +573,13 @@ fn detect(req: &DetectRequest<'_>, options: &KmeansOptions) -> rsod_core::Result
     };
     let mut decision = crate::v2::Decision::default();
     let mut noise = if filter_enabled {
-        crate::noise::NoiseFilter::new(&timestamps, &values, req.interval_ms, &ensemble.models)
+        crate::noise::NoiseFilter::new(
+            &timestamps,
+            &values,
+            req.interval_ms,
+            &ensemble.models,
+            short_window,
+        )
     } else {
         None
     };
@@ -680,6 +757,71 @@ mod tests {
     }
 
     #[test]
+    fn metric_selection_invalidates_unchanged_older_windows_only_when_kind_changes() {
+        let options = KmeansOptions {
+            max_models: 2,
+            v2: Some(crate::V2Options {
+                profile: crate::Profile::Metric,
+                ..Default::default()
+            }),
+            ..replay_options()
+        };
+        let (times, _) = replay_series(240);
+        let mut values = vec![0.; 240];
+        let mut archive = Archive::default();
+        let anchor = 180 * 60;
+        for (range, value, kind, trained) in [
+            (0..0, 0., MetricKind::Sparse, 2),
+            (0..0, 0., MetricKind::Sparse, 0),
+            // Returned rows at and after the boundary cannot affect selection.
+            (180..240, 99., MetricKind::Sparse, 0),
+            (179..180, 11., MetricKind::Sparse, 1),
+            // All older observations are identical, but their transform changes.
+            (120..180, 5., MetricKind::Dense, 2),
+        ] {
+            values[range].fill(value);
+            let fit =
+                fit_windows(&times, &values, 60000, anchor, &options, None, &archive).unwrap();
+            assert_eq!(fit.metric, Some(kind));
+            assert_eq!(fit.trained, trained);
+            assert_eq!(
+                fit.ensemble,
+                train_ensemble(&times[..180], &values[..180], 60000, anchor, &options, None)
+                    .unwrap()
+            );
+            archive.publish(anchor, fit.input, fit.ids, &fit.ensemble.models);
+        }
+    }
+
+    #[test]
+    fn sparse_metric_ignores_isolated_peaks_and_never_bridges_missing_points() {
+        let (times, _) = replay_series(141);
+        let mut current = [100.; 21];
+        current[..11].copy_from_slice(&[100., 0., 1., 2., 0., 3., 4., 0., 1., 1., 1.]);
+        current[11] = f64::NAN;
+        let history = [0.; 120];
+        let request = DetectRequest {
+            history: TimeSeriesInput::new(&times[..120], &history),
+            current: TimeSeriesInput::new(&times[120..], &current),
+            interval_ms: 60000,
+            uuid: "sparse-metric".into(),
+            storage: None,
+            cancelled: None,
+            hyper_params: serde_json::json!({"trainWindowSecs":3600, "retrainEverySecs":3600, "maxModels":1,
+                "minModelsForAlert":1, "v2":{"profile":"metric","noiseFilter":true}}),
+        };
+        let out = KmeansEngine.detect(&request).unwrap().result;
+        let valid = out.validity.unwrap();
+        assert_eq!(
+            &out.anomalies[..11],
+            &[0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 1.]
+        );
+        assert!(valid[..11].iter().all(|v| *v));
+        assert!(valid[11..20].iter().all(|v| !*v));
+        assert!(valid[20] && out.anomalies[20] == 1.);
+    }
+
+    #[test]
     fn seasonal_revision_outside_local_window_invalidates_calibration() {
         let options = KmeansOptions {
             v2: Some(crate::V2Options {
@@ -731,6 +873,58 @@ mod tests {
         revised[3780 - 57 * 60 - 1] += 30.;
         check(3780, &revised, 1);
         check(3780, &revised, 0);
+    }
+
+    #[test]
+    fn deferred_windows_match_cold_fingerprints_and_models_on_revisions() {
+        let options = KmeansOptions {
+            v2: Some(crate::V2Options {
+                profile: crate::Profile::Metric,
+                ..Default::default()
+            }),
+            max_train_vectors: 121,
+            ..Default::default()
+        };
+        let mut archive = Archive::default();
+        let mut times: Vec<_> = (0..3780).map(|i| i as f64 * 60. + 0.25).collect();
+        let mut values: Vec<_> = (0..3780).map(|i| (1 + i % 23) as f64).collect();
+        let mut compare = |end: usize, times: &[f64], values: &[f64], expected| {
+            let anchor = end as i64 * 60;
+            let fit = |cache: &Archive| {
+                fit_windows(
+                    &times[end - 3600..end],
+                    &values[end - 3600..end],
+                    60_000,
+                    anchor,
+                    &options,
+                    None,
+                    cache,
+                )
+                .unwrap()
+            };
+            let full = fit(&Archive::default());
+            let incremental = fit(&archive);
+            assert_eq!(incremental.ids, full.ids);
+            assert_eq!(incremental.ensemble, full.ensemble);
+            assert_eq!(incremental.trained, expected);
+            archive.publish(
+                anchor,
+                incremental.input,
+                incremental.ids,
+                &incremental.ensemble.models,
+            );
+        };
+        compare(3600, &times, &values, 18);
+        compare(3780, &times, &values, 1);
+        values[3239] += 5.;
+        compare(3780, &times, &values, 3);
+        values[3239] = f64::NAN;
+        compare(3780, &times, &values, 3);
+        times[3000] += 2.;
+        compare(3780, &times, &values, 2);
+        times[3000] = times[2999];
+        assert!(!complete_local_grid(&times, &vec![1.; times.len()], 60_000));
+        assert!(!complete_local_grid(&times[..20], &[f64::MAX; 20], 60_000));
     }
 
     #[test]
