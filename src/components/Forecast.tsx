@@ -15,6 +15,10 @@ const DEDICATED_KEYS: Array<keyof ForecastParams> = [
   'detectPatterns',
   'detectShifts',
   'detectFreezes',
+  'tolerancePct',
+  'volatilityScaling',
+  'confirmPoints',
+  'gapWarmupPoints',
   'uuid',
   'modelName',
 ];
@@ -113,6 +117,7 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
         tooltip="Adaptive counts can use the previous observation during short histories. Conformal tunes the model on historical data and learns from each completed sample."
       >
         <Combobox<ForecastIntervalMode>
+          aria-label="Prediction interval"
           options={INTERVAL_MODES}
           value={mode}
           width={36}
@@ -121,6 +126,59 @@ export const Forecast: React.FC<ForecastProps> = ({ params: saved, onParamsChang
           }
         />
       </InlineField>
+      <InlineField
+        label="Consecutive anomalies"
+        tooltip="Require this many adjacent anomalous samples before marking the chart or returning 1. Missing data and a new UTC model day restart the count."
+      >
+        <Combobox<number>
+          aria-label="Consecutive anomalies"
+          width={14}
+          options={Array.from({ length: 10 }, (_, i) => ({ value: i + 1, label: String(i + 1) }))}
+          value={params.confirmPoints ?? 1}
+          onChange={({ value }) => onParamsChange({ ...params, confirmPoints: value })}
+        />
+      </InlineField>
+      {(params.confirmPoints ?? 1) > 1 && (
+        <div>Isolated spikes will be suppressed. Pending points return 0. Earlier markers are never backfilled.</div>
+      )}
+      <InlineField
+        label="Warmup after gaps"
+        tooltip="Number of uninterrupted samples needed before resuming decisions after missing data. During warmup the result is null."
+      >
+        <Combobox<number>
+          aria-label="Warmup after gaps"
+          width={18}
+          options={Array.from({ length: 65 }, (_, value) => ({ value, label: value ? String(value) : 'Off' }))}
+          value={params.gapWarmupPoints ?? 0}
+          onChange={({ value }) => onParamsChange({ ...params, gapWarmupPoints: value })}
+        />
+      </InlineField>
+      {mode === 'adaptive' && (
+        <>
+          <InlineField
+            label="Boundary tolerance"
+            tooltip="For trained dense counts with a forecast of at least 20, widen each side by this percentage of the forecast. Pattern detection stays active."
+          >
+            <Combobox<number>
+              aria-label="Boundary tolerance"
+              width={16}
+              options={[0, 0.25, 0.5, 1, 2, 3, 4, 5].map((value) => ({ value, label: value + '%' }))}
+              value={params.tolerancePct ?? 0}
+              onChange={({ value }) => onParamsChange({ ...params, tolerancePct: value })}
+            />
+          </InlineField>
+          <InlineField
+            label="Adapt to volatility"
+            tooltip="For trained dense counts, widen each half-width by up to 20% based on the previous 16 prediction errors."
+          >
+            <InlineSwitch
+              aria-label="Adapt to volatility"
+              value={params.volatilityScaling ?? false}
+              onChange={(event) => onParamsChange({ ...params, volatilityScaling: event.currentTarget.checked })}
+            />
+          </InlineField>
+        </>
+      )}
       {mode === 'conformal' && (
         <>
           <InlineField

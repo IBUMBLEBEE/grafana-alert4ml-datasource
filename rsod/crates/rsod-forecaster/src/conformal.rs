@@ -317,12 +317,13 @@ fn load_or_fit(
     history: TimeSeriesInput,
     options: &ForecasterOptions,
     storage: Option<&dyn ModelStorage>,
-    lags: usize,
+    stats: &mut ForecastDiagnostics,
     step: i64,
     mut info: ConformalDiagnostics,
 ) -> Result<Option<(Anchor, Vec<usize>)>> {
     let n = history.len();
     let step_ms = Some(step);
+    let lags = stats.n_lags;
     let (train_end, cut) = split(n);
     let train = TimeSeriesInput::new(
         &history.timestamps[..train_end],
@@ -341,11 +342,15 @@ fn load_or_fit(
     {
         return Ok(None);
     }
-    let periods: Vec<_> = options
+    stats.period_pairs = options
         .periods
         .iter()
-        .copied()
-        .filter(|&p| training_pairs(train, p, step_ms) > 0)
+        .map(|&lag| (lag, training_pairs(train, lag, step_ms)))
+        .collect();
+    let periods: Vec<_> = stats
+        .period_pairs
+        .iter()
+        .filter_map(|&(lag, n)| (n > 0).then_some(lag))
         .collect();
     let negative = options.allow_negative_bounds.unwrap_or(false);
     let mut opts = options.clone();
@@ -428,8 +433,7 @@ pub(super) fn forecast(
     }
     let n = history.len();
     let negative = options.allow_negative_bounds.unwrap_or(false);
-    let Some((anchor, periods)) = load_or_fit(history, options, storage, stats.n_lags, step, info)?
-    else {
+    let Some((anchor, periods)) = load_or_fit(history, options, storage, stats, step, info)? else {
         return Ok(None);
     };
     let Anchor {
@@ -780,12 +784,13 @@ mod tests {
                     n_lags: Some(5),
                     num_threads: Some(1),
                     iteration_limit: Some(8),
-                    periods: vec![30],
+                    periods: vec![30, 405],
                     auto_lags: true,
                     ..Default::default()
                 },
                 None,
                 Policy {
+                    bands: Default::default(),
                     mode: IntervalMode::Conformal,
                     coverage,
                     step_ms: Some(1000),
@@ -816,7 +821,9 @@ mod tests {
         assert_eq!(a.upper_bound.unwrap()[..31], b.upper_bound.unwrap()[..31]);
         assert_eq!(a.anomalies[..30], b.anomalies[..30]);
         assert_eq!(b.anomalies[30], 1.);
-        let info = b.diagnostics.unwrap().forecast.unwrap().conformal.unwrap();
+        let diagnostics = b.diagnostics.unwrap().forecast.unwrap();
+        assert_eq!(diagnostics.period_pairs, [(30, 375), (405, 0)]);
+        let info = diagnostics.conformal.unwrap();
         assert_eq!(
             (
                 info.training_points,
@@ -851,6 +858,7 @@ mod tests {
             },
             None,
             Policy {
+                bands: Default::default(),
                 mode: IntervalMode::Conformal,
                 coverage: 0.95,
                 step_ms: Some(step),

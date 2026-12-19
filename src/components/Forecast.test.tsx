@@ -6,15 +6,21 @@ import { Alert4MLQuery, DEFAULT_FORECAST_PARAMS } from '../types';
 
 jest.mock('@grafana/ui', () => ({
   Combobox: ({
+    'aria-label': label,
     options,
     value,
     onChange,
   }: {
+    'aria-label'?: string;
     options: Array<{ value: string; label: string }>;
     value: string;
     onChange: (option: { value: string }) => void;
   }) => (
-    <select value={value} onChange={(event) => onChange(options.find((o) => String(o.value) === event.target.value)!)}>
+    <select
+      aria-label={label}
+      value={value}
+      onChange={(event) => onChange(options.find((o) => String(o.value) === event.target.value)!)}
+    >
       {options.map((o) => (
         <option key={o.value} value={o.value}>
           {o.label}
@@ -38,7 +44,7 @@ jest.mock('@grafana/ui', () => ({
 it('keeps calibration opt-in and independent of advanced JSON edits', () => {
   const changed = jest.fn();
   const { rerender } = render(<Forecast params={DEFAULT_FORECAST_PARAMS} onParamsChange={changed} />);
-  const mode = screen.getByRole('combobox') as HTMLSelectElement;
+  const mode = screen.getByLabelText('Prediction interval') as HTMLSelectElement;
   expect(mode.value).toBe('standard');
   fireEvent.change(mode, { target: { value: 'calibrated' } });
   expect(changed).toHaveBeenCalledWith({
@@ -74,7 +80,7 @@ it('preserves saved calibration and advanced settings when switching intervals',
     allowNegativeBounds: true,
   };
   const { rerender } = render(<Forecast params={params} onParamsChange={changed} />);
-  const mode = screen.getByRole('combobox') as HTMLSelectElement;
+  const mode = screen.getByLabelText('Prediction interval') as HTMLSelectElement;
   expect(mode.value).toBe('calibrated');
   fireEvent.change(mode, { target: { value: 'dynamic' } });
   const dynamic = changed.mock.calls[0][0];
@@ -101,7 +107,7 @@ it('enables patterns in adaptive counts and preserves the choice when switching 
   const { rerender } = render(<Forecast params={DEFAULT_FORECAST_PARAMS} onParamsChange={changed} />);
   const label = 'Detect sustained shifts';
   expect(screen.queryByLabelText(label)).toBeNull();
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'adaptive' } });
+  fireEvent.change(screen.getByLabelText('Prediction interval'), { target: { value: 'adaptive' } });
   const adaptive = changed.mock.calls[0][0];
   expect(adaptive.intervalMode).toBe('adaptive');
   rerender(<Forecast params={adaptive} onParamsChange={changed} />);
@@ -112,7 +118,7 @@ it('enables patterns in adaptive counts and preserves the choice when switching 
   expect(off.detectShifts).toBe(false);
   rerender(<Forecast params={off} onParamsChange={changed} />);
   expect((screen.getByLabelText('Detect freezes') as HTMLInputElement).checked).toBe(true);
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'standard' } });
+  fireEvent.change(screen.getByLabelText('Prediction interval'), { target: { value: 'standard' } });
   expect(changed.mock.calls[2][0]).toMatchObject({ detectShifts: false, intervalMode: 'standard' });
 });
 
@@ -149,7 +155,7 @@ it('enables automatic selection for new queries and preserves saved manual lag s
 it('keeps nominal coverage separate from alert controls and advanced JSON', () => {
   const changed = jest.fn();
   render(<Forecast params={{ intervalMode: 'conformal', nLags: 5, stdDevMultiplier: 3 }} onParamsChange={changed} />);
-  const [, coverage] = screen.getAllByRole('combobox') as HTMLSelectElement[];
+  const coverage = screen.getByLabelText('Target coverage') as HTMLSelectElement;
   expect(coverage.value).toBe('0.95');
   expect(screen.queryByDisplayValue('3')).toBeNull();
   fireEvent.change(coverage, { target: { value: '0.99' } });
@@ -158,4 +164,21 @@ it('keeps nominal coverage separate from alert controls and advanced JSON', () =
   expect(changed.mock.calls[1][0].coverage).toBeUndefined();
   fireEvent.click(screen.getByLabelText('Detect sustained shifts'));
   expect(changed.mock.calls[2][0].detectShifts).toBe(false);
+});
+
+it('keeps adaptive limits independent from confirmation and legacy JSON', () => {
+  const changed = jest.fn();
+  const params = { intervalMode: 'adaptive' as const, nLags: 5, confirmPoints: 2, gapWarmupPoints: 5 };
+  render(<Forecast params={params} onParamsChange={changed} />);
+  expect(screen.getByText(/Isolated spikes/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Boundary tolerance'), { target: { value: '1' } });
+  expect(changed).toHaveBeenLastCalledWith({ ...params, tolerancePct: 1 });
+  fireEvent.click(screen.getByLabelText('Adapt to volatility'));
+  expect(changed).toHaveBeenLastCalledWith({ ...params, volatilityScaling: true });
+  fireEvent.change(screen.getByLabelText('Consecutive anomalies'), { target: { value: '1' } });
+  expect(changed).toHaveBeenLastCalledWith({ ...params, confirmPoints: 1 });
+  fireEvent.change(screen.getByLabelText('Warmup after gaps'), { target: { value: '0' } });
+  expect(changed).toHaveBeenLastCalledWith({ ...params, gapWarmupPoints: 0 });
+  fireEvent.change(screen.getByDisplayValue(/nLags/), { target: { value: '{"nLags":6,"confirmPoints":1}' } });
+  expect(changed).toHaveBeenLastCalledWith({ ...params, nLags: 6 });
 });

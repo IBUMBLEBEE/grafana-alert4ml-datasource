@@ -26,6 +26,10 @@ pub struct ForecastHyperParams {
     pub allow_negative_bounds: bool,
     pub coverage: f64,
     pub interval_mode: IntervalMode,
+    pub tolerance_pct: f64,
+    pub volatility_scaling: bool,
+    pub confirm_points: usize,
+    pub gap_warmup_points: usize,
     pub detect_shifts: bool,
     pub detect_freezes: bool,
     pub max_bin: u16,
@@ -52,6 +56,10 @@ impl Default for ForecastHyperParams {
             allow_negative_bounds: false,
             coverage: 0.95,
             interval_mode: IntervalMode::Standard,
+            tolerance_pct: 0.,
+            volatility_scaling: false,
+            confirm_points: 1,
+            gap_warmup_points: 0,
             detect_shifts: true,
             detect_freezes: true,
             max_bin: 255,
@@ -71,6 +79,14 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     }
     #[derive(Deserialize)]
     struct Raw {
+        #[serde(rename = "tolerancePct")]
+        tolerance_pct: Option<f64>,
+        #[serde(rename = "volatilityScaling")]
+        volatility_scaling: Option<bool>,
+        #[serde(rename = "confirmPoints")]
+        confirm_points: Option<usize>,
+        #[serde(rename = "gapWarmupPoints")]
+        gap_warmup_points: Option<usize>,
         #[serde(rename = "model_name", default)]
         model_name: Option<String>,
         #[serde(rename = "periods", default)]
@@ -161,6 +177,22 @@ pub fn parse_forecast_hyper_params(value: &Value) -> rsod_core::Result<ForecastH
     } else {
         IntervalMode::Standard
     });
+    p.confirm_points = raw.confirm_points.unwrap_or(1);
+    p.gap_warmup_points = raw.gap_warmup_points.unwrap_or(0);
+    if !(1..=10).contains(&p.confirm_points) || p.gap_warmup_points > 64 {
+        return Err(rsod_core::RsodError::Validation(
+            "Forecast confirmPoints must be 1–10 and gapWarmupPoints must be 0–64",
+        ));
+    }
+    if p.interval_mode == IntervalMode::Adaptive {
+        p.tolerance_pct = raw.tolerance_pct.unwrap_or(0.);
+        p.volatility_scaling = raw.volatility_scaling.unwrap_or(false);
+        if !(0.0..=5.0).contains(&p.tolerance_pct) {
+            return Err(rsod_core::RsodError::Validation(
+                "Forecast tolerancePct must be between 0 and 5",
+            ));
+        }
+    }
     if p.interval_mode == IntervalMode::Conformal {
         p.coverage = raw.coverage.unwrap_or(p.coverage);
         if !(0.80..=0.99).contains(&p.coverage) {
@@ -269,13 +301,17 @@ impl Detector for ForecastEngine {
             log_iterations: fp.log_iterations.map(|v| v as usize),
         };
 
-        let result = forecast_impl(
+        let mut result = forecast_impl(
             req.current,
             req.history,
             &options,
             req.storage,
             crate::Policy {
                 mode: fp.interval_mode,
+                bands: crate::filters::BandOptions {
+                    tolerance_pct: fp.tolerance_pct,
+                    volatility_scaling: fp.volatility_scaling,
+                },
                 coverage: fp.coverage,
                 patterns: crate::adaptive::PatternOptions {
                     shifts: fp.detect_shifts,
@@ -284,6 +320,13 @@ impl Detector for ForecastEngine {
                 step_ms: Some(req.interval_ms),
             },
         )?;
+        crate::filters::confirm(
+            &mut result,
+            req.history,
+            req.interval_ms,
+            fp.confirm_points,
+            fp.gap_warmup_points,
+        );
         Ok(DetectOutput {
             result,
             method: DetectionMethod::Forecast,

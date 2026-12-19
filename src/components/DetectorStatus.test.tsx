@@ -25,3 +25,25 @@ it.each([
   expect(status).toContain(message);
   expect(status).not.toContain('target coverage');
 });
+
+it('explains when a configured period has no finite training pairs', () => {
+  const alert4ml = {
+    algorithm: 'forecast',
+    readiness: 'ready',
+    points: 2,
+    validPoints: 2,
+    forecast: {
+      historyPoints: 2016,
+      usableHistory: 2016,
+      periodPairs: [
+        [288, 1728],
+        [2016, 0],
+      ],
+    },
+  };
+  const series = [{ refId: 'A', fields: [], length: 2, meta: { custom: { alert4ml } } }];
+  render(<DetectorStatus series={series} refId="A" detector="forecast" />);
+  const status = screen.getByRole('status').textContent;
+  expect(status).toContain('lag 2016 skipped');
+  expect(status).toContain('lag 288 · 1728 training pairs');
+});

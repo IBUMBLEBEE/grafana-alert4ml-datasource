@@ -85,7 +85,11 @@ export function DetectorStatus({ series, refId, detector }: { series?: DataFrame
         (forecast.freezesEnabled ?? forecast.patternsEnabled) && 'freeze detection on',
         forecast.latestPattern && `latest point · ${forecast.latestPattern}`,
         `${forecast.usableHistory}/${forecast.historyPoints} usable history points`,
-        ...forecast.periodPairs.map(([lag, pairs]) => `lag ${lag} · ${pairs} training pairs`),
+        ...forecast.periodPairs.map(([lag, pairs]) =>
+          pairs === 0
+            ? `lag ${lag} skipped · no training pairs, check gaps or use a shorter period or longer history`
+            : `lag ${lag} · ${pairs} training pairs`
+        ),
         forecast.calibrationEnabled ? `${forecast.calibrationPoints} calibration errors` : 'calibration off',
         forecast.holdoutMae != null && `holdout MAE ${forecast.holdoutMae.toFixed(2)}`,
         forecast.previousValueMae != null && `previous value MAE ${forecast.previousValueMae.toFixed(2)}`

@@ -187,6 +187,10 @@ export interface ForecastParams {
   detectPatterns?: boolean;
   detectShifts?: boolean;
   detectFreezes?: boolean;
+  tolerancePct?: number;
+  volatilityScaling?: boolean;
+  confirmPoints?: number;
+  gapWarmupPoints?: number;
   modelName?: string;
   periods?: string;
   uuid?: string;

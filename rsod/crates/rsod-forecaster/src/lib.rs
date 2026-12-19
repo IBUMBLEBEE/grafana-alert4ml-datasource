@@ -1,6 +1,7 @@
 mod adaptive;
 mod conformal;
 mod engine;
+mod filters;
 mod intervals;
 mod lags;
 mod snapshot;
@@ -264,6 +265,7 @@ pub fn forecast_with_storage(
 
 #[derive(Default)]
 struct Policy {
+    bands: filters::BandOptions,
     mode: IntervalMode,
     coverage: f64,
     patterns: adaptive::PatternOptions,
@@ -281,6 +283,7 @@ fn forecast_impl(
 ) -> rsod_core::Result<DetectionResult> {
     let Policy {
         mode,
+        bands,
         patterns,
         step_ms,
         ..
@@ -333,11 +336,6 @@ fn forecast_impl(
     let mut stats = ForecastDiagnostics {
         history_points: history_data.len(),
         usable_history: usable,
-        period_pairs: options
-            .periods
-            .iter()
-            .map(|&lag| (lag, training_pairs(history_data, lag, step_ms)))
-            .collect(),
         n_lags,
         interval_mode: mode.name().into(),
         calibration_enabled: mode.needs_holdout(),
@@ -367,6 +365,13 @@ fn forecast_impl(
             mode = IntervalMode::Adaptive;
         }
     }
+    // Standard and fallback models use all available history. Conformal
+    // reports its smaller training subset before the early return above.
+    stats.period_pairs = options
+        .periods
+        .iter()
+        .map(|&lag| (lag, training_pairs(history_data, lag, step_ms)))
+        .collect();
     let mut stability_step = None;
     if mode == IntervalMode::Adaptive {
         let step = step_ms.filter(|s| *s > 0).ok_or(RsodError::Validation(
@@ -515,6 +520,9 @@ fn forecast_impl(
         );
         context.adjust(history_data, data, &values, &mut lower, &mut upper)
     });
+    if let Some(step) = adaptive_step {
+        bands.widen(data, step, interval.sigma, &values, &mut lower, &mut upper);
+    }
     let mut result = DetectionResult::from_bounds(
         data.timestamps
             .iter()
