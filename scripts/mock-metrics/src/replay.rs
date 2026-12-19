@@ -7,6 +7,13 @@ pub const SOURCE_MS: i64 = 300_000;
 pub const STEPS: [i64; 3] = [15_000, 60_000, SOURCE_MS];
 pub const METRICS: [&str; 4] = ["requests", "bytes", "4xx", "5xx"];
 
+#[derive(Clone, Copy)]
+pub enum Replay {
+    Loop,
+    Gap,
+    Once,
+}
+
 pub struct Dataset {
     pub name: &'static str,
     start: i64,
@@ -42,6 +49,7 @@ impl Dataset {
         to: i64,
         step: i64,
         now: i64,
+        replay: Replay,
     ) -> Result<Vec<Point>, String> {
         if !STEPS.contains(&step) {
             return Err(format!("replay step must be one of {STEPS:?}"));
@@ -60,11 +68,22 @@ impl Dataset {
         }
         let anchor = self.start / step;
         Ok((first..end)
+            .filter(|&i| {
+                !matches!(replay, Replay::Once)
+                    || (anchor..anchor + self.bins.len() as i64).contains(&i)
+            })
             .map(|i| {
                 let index = (i - anchor).rem_euclid(self.bins.len() as i64) as usize;
+                // Preserve the epoch grid. Both edge bins can be incomplete.
+                // serde_json encodes non-finite samples as JSON null.
+                let edge = index == 0 || index + 1 == self.bins.len();
                 Point {
                     time: i * step,
-                    value: self.bins[index][column] as f64,
+                    value: if edge && matches!(replay, Replay::Gap) {
+                        f64::NAN
+                    } else {
+                        self.bins[index][column] as f64
+                    },
                 }
             })
             .collect())
@@ -112,12 +131,40 @@ mod tests {
     }
 
     #[test]
+    fn single_pass_preserves_unique_source_rows_at_every_speed() {
+        for d in DATASETS.iter() {
+            for step in STEPS {
+                let duration = step * d.bins.len() as i64;
+                let end = d.start + duration;
+                let rows = d
+                    .series(
+                        "requests",
+                        d.start - duration,
+                        end + duration,
+                        step,
+                        end + duration,
+                        Replay::Once,
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), d.bins.len());
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.time, d.start + i as i64 * step);
+                    assert_eq!(row.value, d.bins[i][0] as f64);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn complete_bins_repeat_across_history_refresh_and_zoom() {
         for d in DATASETS.iter() {
             for step in STEPS {
                 let start = d.start;
                 let now = start + 3 * step - 1;
-                let read = |from, to| d.series("requests", from, to, step, now).unwrap();
+                let read = |from, to| {
+                    d.series("requests", from, to, step, now, Replay::Loop)
+                        .unwrap()
+                };
                 let all = read(start - 2 * step, start + 4 * step);
                 assert_eq!(all.len(), 4);
                 assert_eq!(all[1].value, d.bins.last().unwrap()[0] as f64);

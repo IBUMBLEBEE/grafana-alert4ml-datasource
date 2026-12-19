@@ -1,6 +1,6 @@
 //! HTTP routes for the mock metrics API.
 
-use crate::replay::{DATASETS, METRICS, SOURCE_MS, STEPS};
+use crate::replay::{Replay, DATASETS, METRICS, SOURCE_MS, STEPS};
 use crate::scenario::{SCENARIOS, SCENARIO_META};
 use crate::series::{build_series, now_ms, parse_time_ms};
 use axum::extract::Query;
@@ -20,6 +20,8 @@ pub struct SeriesQuery {
     pub to: Option<String>,
     pub step: Option<i64>,
     pub metric: Option<String>,
+    #[serde(rename = "replayMode")]
+    pub replay: Option<String>,
     pub burst_at_ms: Option<i64>,
     #[serde(default = "default_format")]
     pub format: String,
@@ -74,6 +76,7 @@ async fn scenarios() -> Json<Value> {
             "metrics": METRICS,
             "stepsMs": STEPS,
             "sourceIntervalMs": SOURCE_MS,
+            "replay": ["loop", "gap", "once"],
         })
     }));
     Json(json!({ "scenarios": list }))
@@ -92,7 +95,19 @@ fn series_at(q: SeriesQuery, now: i64) -> Result<(StatusCode, Value), String> {
     let (step_ms, data) = if let Some(dataset) = DATASETS.iter().find(|d| d.name == q.scenario) {
         let step = q.step.unwrap_or(SOURCE_MS);
         let metric = q.metric.as_deref().unwrap_or("requests");
-        let mut points = dataset.series(metric, from_ms, to_ms, step, now)?;
+        let mut points = dataset.series(
+            metric,
+            from_ms,
+            to_ms,
+            step,
+            now,
+            match q.replay.as_deref() {
+                None | Some("loop") => Replay::Loop,
+                Some("once") => Replay::Once,
+                Some("gap") => Replay::Gap,
+                _ => return Err("replayMode must be loop, gap or once".into()),
+            },
+        )?;
         if let Some(start) = q.burst_at_ms {
             if !matches!(metric, "requests" | "5xx") || start.rem_euclid(step) != 0 {
                 return Err("burst_at_ms requires a step-aligned time and requests or 5xx".into());
@@ -106,8 +121,10 @@ fn series_at(q: SeriesQuery, now: i64) -> Result<(StatusCode, Value), String> {
         }
         (step, points)
     } else {
-        if q.metric.is_some() || q.burst_at_ms.is_some() {
-            return Err("metric and burst_at_ms are only available for HTTP log replay".into());
+        if q.metric.is_some() || q.burst_at_ms.is_some() || q.replay.is_some() {
+            return Err(
+                "metric, burst_at_ms and replayMode are only available for HTTP log replay".into(),
+            );
         }
         let step = q.step.unwrap_or(60_000);
         (step, build_series(&q.scenario, from_ms, to_ms, step)?)
@@ -159,6 +176,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gaps_are_null_on_both_sides_even_with_injection_and_zoom() {
+        let path = "/api/series?scenario=zanbil&step=15000&to=1548116730000&replayMode=gap&burst_at_ms=1548116700000&format=array";
+        let rows = get_json(&format!("{path}&from=1548116670000"), StatusCode::OK).await;
+        assert!(rows[0]["value"].is_number());
+        assert_eq!(rows[1], json!({"time":1548116685000_i64,"value":null}));
+        assert_eq!(rows[2], json!({"time":1548116700000_i64,"value":null}));
+        assert_eq!(rows[3]["value"], 1122.);
+        let zoom = get_json(&format!("{path}&from=1548116700000"), StatusCode::OK).await;
+        assert_eq!(zoom.as_array().unwrap(), &rows.as_array().unwrap()[2..]);
+        get_json(
+            "/api/series?scenario=flat&replayMode=once",
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn replay_burst_is_identical_when_zooming() {
         let url = "/api/series?scenario=elastic-apache&format=array&to=1432087200000";
         let original = get_json(&format!("{url}&from=1432083600000"), StatusCode::OK).await;
@@ -203,6 +237,7 @@ mod tests {
         assert_eq!(original["data"][0]["value"], 65167.0);
         for bad in [
             "metric=latency",
+            "replayMode=bad",
             "burst_at_ms=1",
             "metric=bytes&burst_at_ms=1432084200000",
             "step=1000",

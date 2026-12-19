@@ -17,10 +17,8 @@ def replay(source, algorithm, params, days=1):
     end = min(start + days * DAY, int(rows[-1]["timestamp_ms"]) + STEP)
     q = detector(source, STEP, 21, "alert_signal")
     up = upstream(source, STEP)
-    # Exclude looped observations preceding the first recorded request. Keep
-    # queries with different history lengths separate in the upstream cache.
-    up["root_selector"] = f"$[time >= {first}]"
-    up["url"] += f"&replay={algorithm}-{params.get('maxModels', 0)}"
+    # Keep the first training window strictly inside the recorded fixture.
+    up["url"] += "&replayMode=once"
     q.update(rawQuery=up, targets=[up], detectType=algorithm, hyperParams=params,
              supportDetect="baseline" if algorithm == "dynamics" else "machine_learning",
              historyTimeRange=dict(durationMs=DAY * 7 if algorithm != "kmeans" else 3600000))
