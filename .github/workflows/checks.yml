@@ -57,8 +57,7 @@ jobs:
         run: rustup show active-toolchain
       - run: cargo fmt --all --check
       - name: Test offline HTTP log replay fixtures and API
-        working-directory: .
-        run: cargo test --locked --manifest-path scripts/mock-metrics/Cargo.toml
+        run: cargo test --locked --manifest-path ../scripts/mock-metrics/Cargo.toml
       - run: cargo check --locked --release -p rsod-backend
       - run: cargo test --locked -p rsod-storage -p rsod-kmeans postgres_ -- --ignored
       - run: cargo test --locked --workspace --no-fail-fast

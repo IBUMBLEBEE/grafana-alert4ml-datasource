@@ -61,9 +61,13 @@ The default Compose image is `grafana/grafana-enterprise:13.4.0-ubuntu`. CI runs
 
 Before starting a newer Grafana with existing local data, stop the stack and back up `.config/data/grafana`. Startup can migrate the database. Restore the backup before rolling back the image. Use `GRAFANA_VERSION` to override the Compose tag.
 
+Install rustup and Zig 0.15.2 before building the backend. Run Cargo commands from `rsod/` so rustup selects the [pinned stable toolchain](rsod/rust-toolchain.toml) used by CI.
+
 ```shell
 git clone https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource.git
 cd grafana-alert4ml-datasource
+(cd rsod && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+(cd rsod && cargo install cargo-zigbuild --locked)
 make
 ```
 

@@ -110,7 +110,7 @@ Plugin logs: `GF_LOG_FILTERS=plugin.ibumblebee-alert4ml-datasource:debug`
 
 - Rust：workspace with `rsod-` prefix for crates
 - TypeScript：Grafana plugin conventions，`@grafana/eslint-config`
-- Node 22，npm 10.9，Rust nightly-2025-12-05，Zig 0.15.2
+- Node 22，npm 10.9，Rust 版本见 `rsod/rust-toolchain.toml`，Zig 0.15.2
 
 ## 工作入口判断
 

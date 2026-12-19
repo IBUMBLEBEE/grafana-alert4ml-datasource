@@ -56,14 +56,17 @@ impl KmeansModel {
                 return Err(rsod_core::RsodError::Cancelled);
             }
             let mut sums = [[0.0; FEATURE_WIDTH]; 2];
-            let mut counts = [0usize; 2];
+            // With two clusters the assignment (0 or 1) is also the
+            // contribution to the second count. Keep one running sum.
+            let mut second_count = 0;
             for vector in vectors {
                 let cluster = nearest_center(vector, &centers);
-                counts[cluster] += 1;
+                second_count += cluster;
                 for (sum, value) in sums[cluster].iter_mut().zip(vector) {
                     *sum += *value;
                 }
             }
+            let counts = [vectors.len() - second_count, second_count];
             let mut next = centers;
             for cluster in 0..2 {
                 if counts[cluster] == 0 {
@@ -196,6 +199,18 @@ mod tests {
         let a = KmeansModel::train(&vectors, 0, 1, 7, 100).unwrap();
         let b = KmeansModel::train(&vectors, 0, 1, 7, 100).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn unequal_clusters_use_their_own_counts() {
+        let vectors = [[0.0; 6], [1.0; 6], [2.0; 6], [12.0; 6]];
+        for seed in 0..16 {
+            let mut centers = KmeansModel::train(&vectors, 0, 1, seed, 100)
+                .unwrap()
+                .centers;
+            centers.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            assert_eq!(centers, [[1.0; 6], [12.0; 6]]);
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl Reservation<'_> {
         if bytes > self.bytes {
             let additional = bytes - self.bytes;
             self.counter
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     let total = used + additional;
                     (total <= LIMIT).then_some(total)
                 })

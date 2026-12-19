@@ -10,15 +10,14 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@nightly
-      with:
-        toolchain: nightly-2025-12-05
-        targets: ${{ inputs.target }}
-
-    - name: Add Rust musl target
+    - name: Install the musl target for the pinned Rust toolchain
       shell: bash
-      run: rustup target add ${{ inputs.target }} --toolchain nightly-2025-12-05
+      working-directory: rsod
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup show active-toolchain
+        rustup target add "$TARGET"
 
     - name: Install zig
       shell: bash
@@ -32,6 +31,7 @@ runs:
 
     - name: Install cargo-zigbuild
       shell: bash
+      working-directory: rsod
       run: cargo install cargo-zigbuild --locked
 
     - name: Build plugin backend
