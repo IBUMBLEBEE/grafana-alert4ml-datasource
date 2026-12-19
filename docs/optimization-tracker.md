@@ -1,5 +1,7 @@
 # Alert4ML 优化跟踪
 
+[Forecast 回放边界与告警过滤](forecast-filters.md) 记录了单次评测、循环接缝处理、区间调整和连续确认对检出率的影响。
+
 [Forecast P0～P2 优化与验证](forecast-conformal.md) 记录了自动滞后、保形校准、在线修正、多尺度检测以及与 Adaptive 的同样本对比。Conformal 仍为可选实验模式。
 
 [Forecast 性能基线与优化结果](forecast-performance.md) 记录了默认、动态和自适应区间的冷查询、刷新、并发及 Grafana 接口耗时，并提供结果一致性检查命令。

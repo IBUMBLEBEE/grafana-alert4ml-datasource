@@ -33,6 +33,18 @@ Each row shows K-means with anomaly markers, the corresponding alert signal, and
 
 `GRAFANA_URL` is the host-side URL. `GRAFANA_INTERNAL_URL` defaults to `http://127.0.0.1:3000` for the Alert4ML callback inside Grafana. `MOCK_METRICS_URL` defaults to `http://mock-metrics:9108` as seen by Infinity. Set these before installation if the services run outside Compose. For cleanup remove the two dashboards and the two HTTP Replay datasources, then the dedicated `http-replay-*` Viewer account if one was created.
 
+## Forecast validation
+
+For interactive looping dashboards use `replayMode=gap`. Both edge buckets of each cycle return null on the original grid, including when injecting a burst. With a 15-second step, use a 72-minute daily period, a 15-second detection interval and five warmup observations after each gap. Looped training windows can still contain the same log records as the chart.
+
+For quality measurements use `replayMode=once`. The first row is anchored to its source timestamp at every speed. Out-of-range buckets are omitted. With the HTTP Replay datasources installed, run the following from the project root.
+
+```bash
+python3 scripts/mock-metrics/forecast_replay.py --install
+```
+
+This checks all Zanbil rows against the source CSV, verifies a disjoint UTC holdout day, and tests a loop boundary, warmup and zoom. It creates the missing `forecast-zanbil-once` dashboard. Omit `--install` for read-only checks. Use the same environment variables as above. See [measured tradeoffs](../../docs/forecast-filters.md).
+
 ## Choose data and speed
 
 For a fixed original-versus-injected comparison, run `python3 scripts/quality/evaluate.py` from the repository root. With the updated mock service, plugin and local login configured, run `python3 scripts/mock-metrics/grafana_replay.py --install --compare artifacts/http-eval`. The extra dashboard at `/d/http-replay-sparse/http` compares the two detector settings with the first held-out Apache hour. Omit `--install` to verify without saving a dashboard. See [evaluation details](../../docs/http-detection-quality.md).
@@ -47,11 +59,12 @@ http://mock-metrics:9108/api/series?scenario=zanbil&metric=requests&step=15000&f
 
 | Parameter | Choices |
 | --- | --- |
+| `replayMode` | `loop` (default), `gap`, or `once` |
 | `scenario` | `zanbil`, `worldcup98`, `elastic-apache` |
 | `metric` | `requests` (default), `bytes`, `4xx`, `5xx` |
 | `step` | `300000` (default, 1×), `60000` (5×), `15000` (20×) |
 
-Every sample is a five-minute count or byte sum, including during acceleration. Divide requests by 300 for source requests per second. Intervals are epoch aligned, timestamped at the start, and returned only when fully within the query and complete at server time. Queries exceeding 50,000 replay points fail instead of changing the step. Each source loops independently with the first fixture timestamp as its anchor. Queries at the original dates and 1× return the fixture values.
+Every sample is a five-minute count or byte sum, including during acceleration. Divide requests by 300 for source requests per second. Intervals are epoch aligned, timestamped at the start, and returned only when fully within the query and complete at server time. Queries exceeding 50,000 replay points fail instead of changing the step. By default, each source loops independently with the first fixture timestamp as its anchor. Queries at the original dates and 1× return the fixture values.
 
 The last-to-first join can create a spike. Repeated windows reinject the same data into training. Accelerating changes seasonality and model timing. Use the samples to reproduce behavior, not to estimate production precision or recall. No fault labels are provided. A zero means no matching record in that bin. It cannot distinguish a quiet period from a gap in collection. For a separate missing-data test use the synthetic `sparse` scenario.
 

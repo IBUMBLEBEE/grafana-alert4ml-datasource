@@ -32,11 +32,16 @@ fn main() {
     } else {
         "adaptive"
     };
-    let params = json!({
+    let mut params = json!({
         "periods": periods, "numThreads": 1, "nLags": 5, "autoLags": auto_lags,
         "budget": 1.0, "seed": 0, "maxBin": 255, "intervalMode": mode,
         "detectShifts": true, "detectFreezes": true
     });
+    if std::env::args().any(|arg| arg == "--filters") {
+        assert_eq!(mode, "adaptive");
+        params["tolerancePct"] = json!(1.0);
+        params["volatilityScaling"] = json!(true);
+    }
     let mut pos = first;
     const DAY: i64 = 86_400_000;
     while pos < times.len() {

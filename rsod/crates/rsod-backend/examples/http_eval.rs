@@ -158,8 +158,14 @@ fn forecast_replay(out: &mut dyn Write, source: &str, times: &[f64], values: &[f
     let late = source == "nasa-late";
     let window = if late { 864 } else { 2016 };
     let pos = if late { 4 } else { 2 };
-    let params =
-        json!({"intervalMode":mode,"autoLags":true,"periods":"24h,7d","seed":0,"numThreads":1});
+    let params = match mode {
+        "tuned" | "confirmed" => json!({"intervalMode":"adaptive","autoLags":true,"periods":"24h",
+            "tolerancePct":1.0, "volatilityScaling":true, "confirmPoints":if mode=="confirmed" {2} else {1},
+            "numThreads":1,"seed":0}),
+        _ => {
+            json!({"intervalMode":mode,"autoLags":true,"periods":"24h,7d","seed":0,"numThreads":1})
+        }
+    };
     let config = format!("forecast-{mode}");
     for i in 1..times.len() {
         if times[i] as i64 % 86400 != 0 {
@@ -289,7 +295,7 @@ fn labeled(out: &mut impl Write) {
     writeln!(out, "{trial}").unwrap();
 }
 
-fn forecast_pairs(out: &mut impl Write, nasa: Option<String>) {
+fn forecast_pairs(out: &mut impl Write, nasa: Option<String>, modes: &[&str]) {
     let zanbil = include_str!("../../../../scripts/mock-metrics/fixtures/zanbil.csv");
     let run = |out: &mut dyn Write, source: &str, csv: &str| {
         let (times, values): (Vec<_>, Vec<_>) = csv
@@ -304,7 +310,7 @@ fn forecast_pairs(out: &mut impl Write, nasa: Option<String>) {
             })
             .unzip();
         assert!(!times.is_empty() && times.windows(2).all(|w| w[1] > w[0]));
-        for mode in ["adaptive", "conformal"] {
+        for mode in modes {
             forecast_replay(out, source, &times, &values, mode);
         }
     };
@@ -324,8 +330,12 @@ fn main() {
     let file = std::fs::File::create(std::env::args().nth(1).expect("output JSONL path")).unwrap();
     let mut out = BufWriter::new(file);
     if let Some(action) = std::env::args().nth(2) {
-        assert_eq!(action, "--forecast-pairs");
-        forecast_pairs(&mut out, std::env::args().nth(3));
+        let modes: &[&str] = match action.as_str() {
+            "--forecast-pairs" => &["adaptive", "conformal"],
+            "--forecast-filters" => &["adaptive", "tuned", "confirmed"],
+            _ => panic!("unknown action"),
+        };
+        forecast_pairs(&mut out, std::env::args().nth(3), modes);
         out.flush().unwrap();
         return;
     }

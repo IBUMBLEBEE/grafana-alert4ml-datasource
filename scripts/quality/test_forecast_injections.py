@@ -1,7 +1,7 @@
 import unittest
 
 from evaluate import BIN
-from forecast_injections import MODES, summarize
+from forecast_injections import FILTERS, MODES, summarize
 
 
 def trial(mode, start=0):
@@ -37,3 +37,21 @@ class InjectionTests(unittest.TestCase):
         rows[1]["events"][0]["signals"][0] = 1
         with self.assertRaisesRegex(ValueError, "prefix"):
             summarize(rows, ["zanbil"])
+
+    def test_requires_all_filter_settings_on_the_same_events(self):
+        rows = [trial(m) for m in FILTERS]
+        for i, row in enumerate(rows[1:], 1):
+            row["params"] = dict(intervalMode="adaptive", volatilityScaling=True, tolerancePct=1, confirmPoints=i)
+        results = summarize(rows, ["zanbil"], FILTERS)
+        self.assertEqual({r["mode"] for r in results}, set(FILTERS))
+        with self.assertRaisesRegex(ValueError, "different windows"):
+            summarize(rows[:-1], ["zanbil"], FILTERS)
+        rows[2]["params"]["confirmPoints"] = 1
+        with self.assertRaisesRegex(ValueError, "Unexpected detector"):
+            summarize(rows, ["zanbil"], FILTERS)
+
+    def test_rejects_same_nasa_bucket_in_two_history_windows(self):
+        sources = ["nasa", "nasa-late"]
+        rows = [dict(trial(mode), source=src) for mode in MODES for src in sources]
+        with self.assertRaisesRegex(ValueError, "Overlapping NASA"):
+            summarize(rows, sources)

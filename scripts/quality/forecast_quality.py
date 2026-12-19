@@ -133,10 +133,13 @@ def main():
     p.add_argument("--seed", type=int, action="append", help="Repeat for multiple synthetic runs")
     p.add_argument("--suite", choices=["all", "nab", "synthetic", "http"], default="all")
     p.add_argument("--conformal", action="store_true", help="Evaluate Conformal instead of Adaptive")
+    p.add_argument("--filters", action="store_true", help="Adaptive with 1% tolerance and volatility scaling")
     p.add_argument("--fixed-lags", action="store_true", help="Disable automatic lag selection")
     p.add_argument("--nasa", type=Path, help="Optional NASA requests 5m CSV")
     p.add_argument("--check", action="store_true", help="Enforce group-level quality targets")
     args = p.parse_args()
+    if args.filters and args.conformal:
+        p.error("--filters requires Adaptive")
     seeds = args.seed or [872613, 872614, 872615]
     if len(set(seeds)) != len(seeds):
         p.error("Use distinct seeds")
@@ -162,10 +165,13 @@ def main():
     command = [args.worker or WORKER]
     if args.conformal:
         command.append("--conformal")
+    if args.filters:
+        command.append("--filters")
     if args.fixed_lags:
         command.append("--fixed-lags")
     (out / "run.json").write_text(json.dumps(
-        dict(seeds=seeds, suite=args.suite, intervalMode="conformal" if args.conformal else "adaptive", autoLags=not args.fixed_lags)
+        dict(seeds=seeds, suite=args.suite, intervalMode="conformal" if args.conformal else "adaptive",
+             autoLags=not args.fixed_lags, tolerancePct=1 if args.filters else 0, volatilityScaling=args.filters)
     ))
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda c: measure(command, out, c), cases))

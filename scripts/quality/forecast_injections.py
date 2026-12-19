@@ -1,4 +1,4 @@
-"""Compare Adaptive and Conformal on paired, five-minute HTTP injections."""
+"""Compare Forecast settings on paired, five-minute HTTP injections."""
 
 import argparse
 import hashlib
@@ -12,21 +12,36 @@ from evaluate import BIN, FIXTURES, ROOT, write_csv
 from metrics import ratio
 
 MODES = ("adaptive", "conformal")
+FILTERS = ("adaptive", "tuned", "confirmed")
 
 
-def summarize(trials, sources):
+def summarize(trials, sources, modes=MODES):
     """Reject missing, duplicated or misaligned pairs before computing any rates."""
-    outcomes = {mode: {} for mode in MODES}
-    controls = {mode: {} for mode in MODES}
+    outcomes = {mode: {} for mode in modes}
+    controls = {mode: {} for mode in modes}
     for row in trials:
-        mode = row["params"]["intervalMode"]
+        params = row["params"]
+        mode = params["intervalMode"]
+        if mode not in MODES:
+            raise ValueError("Unexpected interval mode")
+        if modes == FILTERS and mode == "adaptive":
+            if params.get("volatilityScaling") and params.get("tolerancePct") == 1:
+                mode = {1: "tuned", 2: "confirmed"}.get(params.get("confirmPoints"))
+            elif params.get("confirmPoints", 1) != 1 or params.get("tolerancePct") or params.get("volatilityScaling"):
+                raise ValueError("Unexpected baseline settings")
         source = row["source"]
-        if mode not in MODES or row["config"] != f"forecast-{mode}" or source not in sources:
+        if mode not in modes or row["config"] != f"forecast-{mode}" or source not in sources:
             raise ValueError("Unexpected detector or input")
         start = row["start"]
         original = row["control"]
         if len(original) != 12 or not set(original) <= {0, 1} or start % (12 * BIN):
             raise ValueError("Expected a complete UTC hour of decisions")
+        # Both NASA windows refer to the same source file. Different
+        # lookback lengths must never count a control hour twice.
+        if source in ("nasa", "nasa-late"):
+            other = "nasa" if source == "nasa-late" else "nasa-late"
+            if (other, start) in controls[mode]:
+                raise ValueError("Overlapping NASA windows")
         for i, signal in enumerate(original):
             key = source, start + BIN * i
             if key in controls[mode]:
@@ -45,12 +60,12 @@ def summarize(trials, sources):
                 (5 * (i - a + 1) for i in range(a, b) if original[i] == 0 and test[i] == 1), None
             )
     for entries in (outcomes, controls):
-        if entries["adaptive"].keys() != entries["conformal"].keys():
-            raise ValueError("The two modes evaluated different windows")
+        if any(entries["adaptive"].keys() != entries[m].keys() for m in modes[1:]):
+            raise ValueError("The modes evaluated different windows")
         if {key[0] for key in entries["adaptive"]} != set(sources):
             raise ValueError("Missing replay source")
     results = []
-    for mode in MODES:
+    for mode in modes:
         for source in [*sources, "all"]:
             groups = defaultdict(list)
             for (src, _, _, kind), delay in outcomes[mode].items():
@@ -76,6 +91,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--nasa", type=Path, help="Optional NASA five-minute request CSV")
+    parser.add_argument("--filters", action="store_true",
+                        help="Compare original Adaptive, widened bands, and two consecutive detections")
     args = parser.parse_args()
     out = args.output.resolve()
     paths = {"zanbil": FIXTURES / "zanbil.csv"}
@@ -88,12 +105,13 @@ def main():
                     "--example", "http_eval"], cwd=ROOT / "rsod", check=True)
     out.mkdir(parents=True, exist_ok=False)
     raw = out / "trials.jsonl"
-    cmd = [ROOT / "rsod/target/release/examples/http_eval", raw, "--forecast-pairs"]
+    cmd = [ROOT / "rsod/target/release/examples/http_eval", raw,
+           "--forecast-filters" if args.filters else "--forecast-pairs"]
     if args.nasa:
         cmd.append(paths["nasa"])
     subprocess.run(cmd, check=True)
     with raw.open() as f:
-        results = summarize(map(json.loads, f), sources)
+        results = summarize(map(json.loads, f), sources, FILTERS if args.filters else MODES)
     write_csv(out / "metrics.csv", results)
     (out / "inputs.json").write_text(json.dumps(hashes, indent=2) + "\n")
     for row in results:
