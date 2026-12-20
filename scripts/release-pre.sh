@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare a release: bump version and regenerate CHANGELOG via git-cliff.
-# Usage: ./scripts/release-pre.sh <X.Y.Z>
+# Usage: ./scripts/release-pre.sh <X.Y.Z[-alpha.N]>
 
 set -euo pipefail
 
@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<EOF
 Usage: $0 <version>
-Example: $0 0.2.8
+Examples: $0 0.2.8 or $0 0.7.0-alpha.1
 
 Prepares a release by:
   1. Updating package.json and package-lock.json to <version>
@@ -29,8 +29,8 @@ fi
 
 VERSION="$1"
 
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Error: version must be X.Y.Z (e.g. 0.2.8)"
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-alpha\.(0|[1-9][0-9]*))?$ ]]; then
+  echo "Error: version must be X.Y.Z or X.Y.Z-alpha.N"
   exit 1
 fi
 
@@ -72,5 +72,7 @@ echo "  git diff                          # review"
 echo "  git add package.json package-lock.json CHANGELOG.md"
 echo "  git commit -m 'chore(release): v${VERSION}'"
 echo "  git tag -a v${VERSION} -m 'Release v${VERSION}'"
-echo "  git push origin HEAD"
+if [[ "$VERSION" != *-alpha.* ]]; then
+  echo "  git push origin HEAD"
+fi
 echo "  git push origin v${VERSION}       # triggers CI release workflow"

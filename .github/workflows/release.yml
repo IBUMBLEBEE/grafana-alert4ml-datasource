@@ -163,6 +163,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.validate.outputs.tag }}
+          prerelease: ${{ contains(needs.validate.outputs.tag, '-') }}
           body_path: release-notes.md
           files: |
             *.zip
