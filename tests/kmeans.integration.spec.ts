@@ -368,20 +368,35 @@ test('timeStack panel keeps original detection rows as auto interval changes', a
     const hour = await readPanel(1200, 1);
     expect(narrow.sent.maxDataPoints).toBeLessThan(wide.sent.maxDataPoints);
     expect(narrow.sent.intervalMs).toBeGreaterThan(wide.sent.intervalMs);
-    const raw = wide.frames[1].data.values as Array<Array<number | null>>;
-    expect(raw[0]).toHaveLength(1440);
-    const full = wide.frames[1].schema.meta.custom.alert4ml;
+    // Grafana can give even a wide panel fewer than 1440 display points.
+    // Request the full detection grid independently of viewport sizing.
+    const response = await request.post('/api/ds/query', {
+      data: {
+        ...wide.payload,
+        queries: [{ ...wide.sent, intervalMs: 60000, maxDataPoints: 1440 }],
+      },
+    });
+    expect(response.ok()).toBeTruthy();
+    const reference = (await response.json()).results.A;
+    expect(reference.error).toBeUndefined();
+    const raw = reference.frames[1].data.values as Array<Array<number | null>>;
+    expect(raw[0]).toEqual(Array.from({ length: 1440 }, (_, i) => wide.start + i * 60000));
+    const full = reference.frames[1].schema.meta.custom.alert4ml;
+    expect(full.displayIntervalMs).toBe(60000);
     expect(full.anomalyPoints).toBeGreaterThan(0);
     const summary = narrow.frames[1].schema.meta.custom.alert4ml;
+    const wideSummary = wide.frames[1].schema.meta.custom.alert4ml;
     expect(summary.detectIntervalMs).toBe(60000);
     expect(summary.displayIntervalMs).toBeGreaterThan(60000);
     expect(summary.anomalyPoints).toBe(full.anomalyPoints);
-    expect(summary.displayPoints).toBeLessThan(full.displayPoints);
-    for (const { frames } of [narrow, hour]) {
+    expect(wideSummary.anomalyPoints).toBe(full.anomalyPoints);
+    expect(summary.displayPoints).toBeLessThan(wideSummary.displayPoints);
+    for (const { frames } of [narrow, wide, hour]) {
       const [times, values] = frames[0].data.values as [number[], number[]];
+      expect(times.length).toBeGreaterThan(0);
       const fit = frames[1].data.values as Array<Array<number | null>>;
       const indices = times.map((t) => (t - wide.start) / 60000);
-      expect(values).toEqual(indices.map((i) => wide.frames[0].data.values[1][i]));
+      expect(values).toEqual(indices.map((i) => reference.frames[0].data.values[1][i]));
       expect(fit).toEqual(raw.map((column) => indices.map((i) => column[i])));
     }
   } finally {
