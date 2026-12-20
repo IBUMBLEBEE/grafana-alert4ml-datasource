@@ -147,7 +147,7 @@ stationary? {
 |------|------|-------|------|
 | Stationarity tests | ADF + KPSS comparison tests | statrs | The two tests complement each other, robust |
 | Trend analysis | Linear regression + Mann-Kendall | ndarray + hand-written | Classic combination, simple to compute |
-| Seasonality | STL decomposition + ACF peaks | stlrs | Effective and stable |
+| Seasonality | ACF peaks | anofox-forecast | Effective and stable |
 | Periodicity | FFT + ACF | rustfft | Dual frequency-domain + time-domain identification |
 | Data processing | DataFrame | polars (optional) | Convenient for batch processing |
 

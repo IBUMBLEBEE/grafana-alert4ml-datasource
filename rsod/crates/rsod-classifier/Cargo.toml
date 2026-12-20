@@ -8,9 +8,6 @@ publish = false
 rsod-core = { workspace = true }
 ndarray = { workspace = true }
 statrs = { workspace = true }
-stlrs = { workspace = true }
-augurs = { workspace = true }
-augurs-seasons = "0.10.0"
 anofox-forecast = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

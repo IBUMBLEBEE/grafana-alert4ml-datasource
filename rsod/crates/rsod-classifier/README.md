@@ -234,8 +234,7 @@ ELSE:  # stationary
 
 - `rsod-core`: core types and traits
 - `statrs`: statistical functions and distributions
-- `stlrs`: STL decomposition
-- `augurs`: time-series analysis utilities
+- `anofox-forecast` for autocorrelation, trend and descriptive statistics
 - `ndarray`: numerical computation
 
 ## Testing
