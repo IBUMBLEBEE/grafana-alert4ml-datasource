@@ -225,7 +225,8 @@ async function createDetectionPanel(
   request: APIRequestContext,
   page: Page,
   detectType: keyof typeof detectorOptions,
-  outputMode: 'alert_signal' | 'visualization'
+  outputMode: 'alert_signal' | 'visualization',
+  hyperParams: Record<string, unknown> = detectorOptions[detectType].hyperParams
 ) {
   const datasource = await datasourceByName(request, ALERT4ML_DS_NAME);
   const base = await datasourceByName(request, TESTDATA_DS_NAME);
@@ -248,6 +249,7 @@ async function createDetectionPanel(
     datasource,
     detectType,
     ...detectorOptions[detectType],
+    hyperParams,
     targets: [target],
     historyTimeRange: { durationMs: panelHistoryMs[detectType] },
     detectIntervalMs: 60000,
@@ -350,6 +352,42 @@ for (const detectType of ['kmeans', 'dynamics', 'forecast'] as const) {
     }
   );
 }
+
+test('timeStack panel keeps original detection rows as auto interval changes', async ({
+  request,
+  createDataSource,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await createAlert4MLDataSource(createDataSource);
+  await createTestDataSource(createDataSource);
+  const { uid, readPanel } = await createDetectionPanel(request, page, 'dynamics', 'visualization', { timeStack: {} });
+  try {
+    const narrow = await readPanel(650, 24);
+    const wide = await readPanel(1800, 24);
+    const hour = await readPanel(1200, 1);
+    expect(narrow.sent.maxDataPoints).toBeLessThan(wide.sent.maxDataPoints);
+    expect(narrow.sent.intervalMs).toBeGreaterThan(wide.sent.intervalMs);
+    const raw = wide.frames[1].data.values as Array<Array<number | null>>;
+    expect(raw[0]).toHaveLength(1440);
+    const full = wide.frames[1].schema.meta.custom.alert4ml;
+    expect(full.anomalyPoints).toBeGreaterThan(0);
+    const summary = narrow.frames[1].schema.meta.custom.alert4ml;
+    expect(summary.detectIntervalMs).toBe(60000);
+    expect(summary.displayIntervalMs).toBeGreaterThan(60000);
+    expect(summary.anomalyPoints).toBe(full.anomalyPoints);
+    expect(summary.displayPoints).toBeLessThan(full.displayPoints);
+    for (const { frames } of [narrow, hour]) {
+      const [times, values] = frames[0].data.values as [number[], number[]];
+      const fit = frames[1].data.values as Array<Array<number | null>>;
+      const indices = times.map((t) => (t - wide.start) / 60000);
+      expect(values).toEqual(indices.map((i) => wide.frames[0].data.values[1][i]));
+      expect(fit).toEqual(raw.map((column) => indices.map((i) => column[i])));
+    }
+  } finally {
+    await request.delete('/api/dashboards/uid/' + uid);
+  }
+});
 
 test('auto interval changes with zoom and width while overlapping K-means signals stay identical', async ({
   request,

@@ -5,6 +5,7 @@ import {
   Alert4MLSupportDetect,
   DEFAULT_BASELINE_HISTORY,
   DEFAULT_DYNAMICS_PARAMS,
+  LEGACY_DYNAMICS_PARAMS,
   DEFAULT_FORECAST_PARAMS,
   ForecastParams,
   DEFAULT_KMEANS_HISTORY,
@@ -19,7 +20,7 @@ export function modelDefaults(type: string) {
   if (type === Alert4MLBaselineDetectType.Dynamics) {
     return {
       detectIntervalMs: 60_000,
-      hyperParams: { ...DEFAULT_DYNAMICS_PARAMS },
+      hyperParams: { ...DEFAULT_DYNAMICS_PARAMS, timeStack: { ...DEFAULT_DYNAMICS_PARAMS.timeStack } },
       historyTimeRange: { ...DEFAULT_BASELINE_HISTORY },
     };
   }
@@ -46,7 +47,11 @@ export function normalizeQuery(query: Alert4MLQuery): Alert4MLQuery {
       ? Alert4MLBaselineDetectType.Dynamics
       : Alert4MLDetectType.Kmeans);
   const defaults = modelDefaults(detectType);
-  const hyperParams = query.hyperParams ?? defaults.hyperParams;
+  // Only a new selection of Baseline opts into timeStack. A saved Dynamics
+  // query may have relied on the backend defaults without any hyperParams.
+  const hyperParams =
+    query.hyperParams ??
+    (detectType === Alert4MLBaselineDetectType.Dynamics ? { ...LEGACY_DYNAMICS_PARAMS } : defaults.hyperParams);
   return {
     ...query,
     detectType,

@@ -1,5 +1,7 @@
 # Alert4ML 优化跟踪
 
+[Baseline Dynamics 检测质量与性能](dynamics/README.md)记录了旧版默认 Weekly 的历史覆盖、零宽区间、事件命中与误报，以及引擎和 Grafana 单序列查询延迟。
+
 [Forecast 回放边界与告警过滤](forecast-filters.md) 记录了单次评测、循环接缝处理、区间调整和连续确认对检出率的影响。
 
 [Forecast P0～P2 优化与验证](forecast-conformal.md) 记录了自动滞后、保形校准、在线修正、多尺度检测以及与 Adaptive 的同样本对比。Conformal 仍为可选实验模式。

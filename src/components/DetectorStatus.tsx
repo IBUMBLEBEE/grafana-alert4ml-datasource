@@ -9,6 +9,12 @@ interface DetectorMetadata {
   requiredModels: number;
   points: number;
   validPoints: number;
+  detectIntervalMs?: number;
+  displayIntervalMs?: number;
+  displayPoints?: number;
+  anomalyPoints?: number;
+  observedIntervals?: number;
+  expectedIntervals?: number;
   firstValidMs?: number | null;
   forecast?: {
     nLags?: number;
@@ -40,6 +46,16 @@ interface DetectorMetadata {
   };
 }
 
+function stepLabel(ms: number) {
+  if (ms % 3600000 === 0) {
+    return `${ms / 3600000}h`;
+  }
+  if (ms % 60000 === 0) {
+    return `${ms / 60000}m`;
+  }
+  return ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`;
+}
+
 export function DetectorStatus({ series, refId, detector }: { series?: DataFrame[]; refId: string; detector: string }) {
   const statuses = series?.flatMap((frame, index) => {
     const info = frame.meta?.custom?.alert4ml as DetectorMetadata | undefined;
@@ -54,6 +70,22 @@ export function DetectorStatus({ series, refId, detector }: { series?: DataFrame
       info.firstValidMs != null && `first valid ${new Date(info.firstValidMs).toISOString()}`,
       info.reason,
     ];
+    if (info.detectIntervalMs && info.displayIntervalMs) {
+      parts.push(
+        `Detect ${stepLabel(info.detectIntervalMs)} · Display ${stepLabel(info.displayIntervalMs)}`,
+        info.displayPoints != null && `${info.displayPoints} displayed points`,
+        info.anomalyPoints != null && `${info.anomalyPoints} raw anomaly points`
+      );
+      if (
+        info.observedIntervals != null &&
+        info.expectedIntervals != null &&
+        info.observedIntervals < info.expectedIntervals
+      ) {
+        parts.push(
+          `${info.observedIntervals}/${info.expectedIntervals} intervals with data · Check source resolution or gaps`
+        );
+      }
+    }
     if (forecast) {
       const model = forecast.conformal;
       if (model?.fallback) {

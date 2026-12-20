@@ -30,6 +30,21 @@ pub fn readiness_metadata(algorithm: &str, det: &DetectionResult) -> Option<Valu
     }))
 }
 
+/// The input is time ordered. Multiple observations in one slot cannot
+/// compensate for a gap in another slot.
+pub fn observed_intervals(det: &DetectionResult, step: i64) -> usize {
+    let mut previous = None;
+    let mut count = 0;
+    for (&t, &x) in det.timestamps.iter().zip(&det.observed_values) {
+        let slot = t.div_euclid(step);
+        if x.is_finite() && previous != Some(slot) {
+            count += 1;
+            previous = Some(slot);
+        }
+    }
+    count
+}
+
 /// Go's `FrameMeta{Type: FrameTypeTimeSeriesWide}` — wide-format time series.
 fn timeseries_wide_meta() -> Metadata {
     let mut meta = Metadata::default();
@@ -572,6 +587,20 @@ pub fn render_detection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_samples_in_one_interval_count_once() {
+        let det = DetectionResult::from_bounds(
+            vec![1, 51, 100, 201, 220],
+            vec![1., 2., f64::NAN, f64::NAN, 3.],
+            vec![1.; 5],
+            vec![0.; 5],
+            vec![5.; 5],
+            "",
+        )
+        .unwrap();
+        assert_eq!(observed_intervals(&det, 100), 2);
+    }
     use rsod_core::{DetectionResult, PRED_COL};
 
     fn sample_forecast_result() -> DetectionResult {

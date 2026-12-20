@@ -1,0 +1,7 @@
+trend,days,phase,rounds,points,alerts,p50_ms,p95_ms
+weekly,1,new,100,1440,24,10.0304,11.8553
+weekly,1,refresh,100,1440,24,10.0187,11.993
+daily,1,new,100,1440,24,9.9231,12.0537
+daily,1,refresh,100,1440,24,9.899,11.3392
+weekly,7,new,100,10080,168,35.4609,40.6348
+weekly,7,refresh,100,10080,168,21.5923,24.6159

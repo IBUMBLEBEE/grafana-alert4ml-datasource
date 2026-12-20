@@ -1,8 +1,16 @@
 import React, { useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { CoreApp } from '@grafana/data';
-import { Alert4MLQuery, DEFAULT_ALERT4ML_QUERY, DEFAULT_KMEANS_PARAMS, DEFAULT_DYNAMICS_PARAMS } from '../types';
+import {
+  Alert4MLQuery,
+  DEFAULT_ALERT4ML_QUERY,
+  DEFAULT_KMEANS_PARAMS,
+  DEFAULT_DYNAMICS_PARAMS,
+  LEGACY_DYNAMICS_PARAMS,
+  DynamicsParams,
+} from '../types';
 import { EditorProps, QueryEditorv2 } from './QueryEditorv2';
+import { Dynamics } from './Dynamics';
 import { normalizeQuery } from './queryDefaults';
 
 jest.mock('@grafana/runtime', () => ({
@@ -72,7 +80,7 @@ afterEach(() => {
 it('fills missing settings according to the saved detector', () => {
   expect(normalizeQuery({ detectType: 'dynamics' } as Alert4MLQuery)).toMatchObject({
     supportDetect: 'baseline',
-    hyperParams: DEFAULT_DYNAMICS_PARAMS,
+    hyperParams: LEGACY_DYNAMICS_PARAMS,
     detectIntervalMs: 60_000,
   });
 });
@@ -86,6 +94,7 @@ it('keeps model parameters, custom history and interval through a round trip and
   };
   const { changed, onRunQuery, last, unmount } = mount(saved);
   expect(changed).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('option', { name: 'Baseline (Alpha)' })).toHaveValue('baseline');
   fireEvent.change(screen.getByLabelText('Support Detect'), { target: { value: 'baseline' } });
   expect(last()).toMatchObject({
     detectType: 'dynamics',
@@ -173,4 +182,169 @@ it('shows model readiness and the first valid raw point for this query only', ()
   expect(status).toContain('partial ready · 12/18 models · 6/12 valid points');
   expect(status).toContain('1970-01-01T00:05:00.000Z');
   expect(status).not.toContain('more series');
+});
+
+it('preserves hourly settings while opting into an exact Graphite stack', () => {
+  const saved = { trend: 'daily', periodDays: 14, transitionMinutes: 5, stdDevMultiplier: 3 };
+  const change = jest.fn();
+  function Panel() {
+    const [params, setParams] = useState<DynamicsParams>(saved);
+    return (
+      <Dynamics
+        params={params}
+        historyDurationMs={7 * 86400000}
+        detectIntervalMs={60000}
+        onParamsChange={(p) => {
+          setParams(p);
+          change(p);
+        }}
+      />
+    );
+  }
+  render(<Panel />);
+  const edit = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  expect(screen.getByLabelText('Trend')).toHaveValue('daily');
+  expect(screen.getByRole('option', { name: 'Graphite timeStack (Alpha)' })).toHaveValue('timeStack');
+  edit('Baseline method', 'timeStack');
+  expect(screen.queryByLabelText('Transition Minutes')).toBeNull();
+  expect(screen.getByText('aggregate(timeStack(series, "1d", 1, 8), "median", 0)')).toBeInTheDocument();
+  const original = change.mock.calls[change.mock.calls.length - 1][0];
+  expect(screen.getByLabelText('Repeated spikes')).toHaveValue('off');
+  edit('Repeated spikes', 'limit');
+  expect(change).toHaveBeenLastCalledWith({
+    ...original,
+    timeStack: { ...original.timeStack, limitRepeatedSpikes: true },
+  });
+  expect(screen.getByRole('status')).toHaveTextContent('final interval can narrow');
+  edit('Shift count', '6');
+  expect(screen.getByText(/Repeated spike protection is inactive/)).toBeInTheDocument();
+  edit('Shift count', '7');
+  edit('Repeated spikes', 'off');
+  expect(change).toHaveBeenLastCalledWith(original);
+  expect(screen.getByLabelText('Sustained shift')).toHaveValue('off');
+  edit('Sustained shift', 'high');
+  expect(change).toHaveBeenLastCalledWith({
+    ...original,
+    timeStack: { ...original.timeStack, protectLevelShift: 'high' },
+  });
+  expect(screen.getByText(/History automatically extends/)).toHaveTextContent('49 days');
+  expect(screen.getByText(/Protection needs 14 stable days/)).toHaveTextContent('35 days old');
+  expect(screen.getByText(/Protection needs 14 stable days/)).toHaveTextContent('two days of confirmation');
+  expect(screen.queryByText(/aggregate\(timeStack/)).toBeNull();
+  edit('Sustained shift', 'low');
+  edit('Operating minimum', '0');
+  expect(screen.getByText(/Sustained shift protection is inactive/)).toBeInTheDocument();
+  edit('Operating minimum', '');
+  expect(screen.getByLabelText('Sustained shift')).toHaveValue('low');
+  edit('Sustained shift', 'off');
+  expect(change).toHaveBeenLastCalledWith(original);
+  edit('Time shift', '7d');
+  edit('Shift count', '4');
+  expect(screen.getByRole('status')).toHaveTextContent('28 days');
+  edit('First shift', '2');
+  edit('Aggregation', 'average');
+  edit('xFilesFactor', '0.75');
+  expect(change).toHaveBeenLastCalledWith({
+    ...saved,
+    timeStack: {
+      timeShiftUnit: '7d',
+      timeShiftStart: 2,
+      timeShiftEnd: 6,
+      aggregate: 'average',
+      xFilesFactor: 0.75,
+    },
+  });
+  const symmetric = change.mock.calls[change.mock.calls.length - 1][0];
+  expect(screen.getByLabelText('Timestamp matching')).toHaveValue('exact');
+  edit('Timestamp matching', 'interval');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, alignToInterval: true },
+  });
+  expect(screen.queryByText(/aggregate\(timeStack/)).toBeNull();
+  expect(screen.getByText(/Empty intervals stay missing/)).toBeInTheDocument();
+  edit('Timestamp matching', 'exact');
+  expect(change).toHaveBeenLastCalledWith(symmetric);
+  edit('Operating minimum', '0');
+  edit('Operating maximum', '95');
+  edit('Reserve shifts', '2');
+  expect(screen.getByRole('status')).toHaveTextContent('49 days');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, historyGuard: { min: 0, max: 95, reserveShifts: 2 } },
+  });
+  edit('Operating minimum', '97');
+  expect(screen.getByRole('alert')).toHaveTextContent('Operating minimum');
+  edit('Operating minimum', '');
+  edit('Operating maximum', '');
+  expect(screen.queryByLabelText('Reserve shifts')).toBeNull();
+  expect(change).toHaveBeenLastCalledWith(symmetric);
+  expect(screen.queryByLabelText('Target coverage')).toBeNull();
+  edit('Interval method', 'residual');
+  expect(screen.getByLabelText('Target coverage')).toHaveValue('0.98');
+  expect(screen.getByText(/Fewer than 100 valid historical errors/)).toBeInTheDocument();
+  edit('Target coverage', '0.95');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95 },
+  });
+  expect(screen.getByLabelText('Event handling')).toHaveValue('point');
+  edit('Event handling', 'adaptive');
+  expect(screen.getByRole('alert')).toHaveTextContent('stop alerting after six hours');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95, adaptHighLevel: true },
+  });
+  edit('Event handling', 'breakout');
+  expect(screen.getByText(/Increase Shift count/)).toBeInTheDocument();
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95, adaptHighLevel: true, earlyBreakout: true },
+  });
+  edit('Event handling', 'adaptive');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95, adaptHighLevel: true },
+  });
+  edit('Event handling', 'breakout');
+  edit('Event handling', 'reduce');
+  expect(screen.getByRole('alert')).toHaveTextContent('Only existing pointwise alerts');
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95, adaptHighLevel: true, reduceOnly: true },
+  });
+  edit('Event handling', 'confirm');
+  expect(screen.getByLabelText('Event handling')).toHaveValue('confirm');
+  expect(screen.getByText(/Ten consecutive deviations/)).toBeInTheDocument();
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: {
+      ...symmetric.timeStack,
+      residualCoverage: 0.95,
+      adaptHighLevel: true,
+      reduceOnly: true,
+      confirmBias: true,
+    },
+  });
+  edit('Event handling', 'point');
+  expect(screen.queryByText(/Ten consecutive deviations/)).toBeNull();
+  expect(change).toHaveBeenLastCalledWith({
+    ...symmetric,
+    timeStack: { ...symmetric.timeStack, residualCoverage: 0.95 },
+  });
+  edit('Event handling', 'confirm');
+  edit('Interval method', 'symmetric');
+  expect(screen.queryByLabelText('Event handling')).toBeNull();
+  expect(change).toHaveBeenLastCalledWith(symmetric);
+  edit('Baseline method', 'legacy');
+  expect(change).toHaveBeenLastCalledWith(saved);
+});
+
+it('keeps an empty timeStack enabled on load and fills only its display defaults', () => {
+  const saved = { timeStack: {} };
+  const change = jest.fn();
+  render(<Dynamics params={saved} historyDurationMs={86400000} detectIntervalMs={60000} onParamsChange={change} />);
+  expect(screen.getByLabelText('Shift count')).toHaveValue(7);
+  expect(screen.getByRole('status')).toHaveTextContent('7 days');
+  expect(change).not.toHaveBeenCalled();
 });

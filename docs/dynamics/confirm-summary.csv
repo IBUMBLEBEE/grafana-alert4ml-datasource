@@ -1,0 +1,7 @@
+matching,config,references,hits,unavailable,active_at_ref,onsets,p95_minutes
+exact,pointwise,92,75,10,66,68,80.0
+exact,reduce,92,75,10,63,67,200.0
+exact,confirm,92,75,10,64,67,200.0
+utc,pointwise,92,87,1,78,79,80.0
+utc,reduce,92,87,1,75,78,200.0
+utc,confirm,92,87,1,76,78,200.0

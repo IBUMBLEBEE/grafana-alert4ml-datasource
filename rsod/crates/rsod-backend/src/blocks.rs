@@ -134,7 +134,16 @@ impl Parts {
                     .and_then(|m| m.custom.as_mut())
                     .and_then(|m| m.get_mut("alert4ml")),
             ) {
-                for key in ["points", "validPoints"] {
+                for key in [
+                    "points",
+                    "validPoints",
+                    "anomalyPoints",
+                    "displayPoints",
+                    "observedIntervals",
+                ] {
+                    if early.get(key).is_none() && late.get(key).is_none() {
+                        continue;
+                    }
                     late[key] = serde_json::json!(
                         early[key].as_u64().unwrap_or_default()
                             + late[key].as_u64().unwrap_or_default()
@@ -205,7 +214,8 @@ mod tests {
                 .with_field(vec![5.].into_field("Value"));
             let state = serde_json::json!({
                 "points": 10, "validPoints": i, "firstValidMs": (i > 0).then_some(i * 1000),
-                "activeModels": i,
+                "activeModels": i, "detectIntervalMs":60000, "displayIntervalMs":300000,
+                "anomalyPoints": i, "displayPoints":2, "expectedIntervals":30, "observedIntervals":9,
             });
             frame
                 .meta
@@ -220,7 +230,9 @@ mod tests {
         assert_eq!(
             status,
             &serde_json::json!({
-                "points":30, "validPoints":3, "firstValidMs":1000, "activeModels":2
+                "points":30, "validPoints":3, "firstValidMs":1000, "activeModels":2,
+                "detectIntervalMs":60000, "displayIntervalMs":300000,
+                "anomalyPoints":3, "displayPoints":6, "expectedIntervals":30, "observedIntervals":27
             })
         );
     }

@@ -1,0 +1,5 @@
+config,source,mode,points,valid,normal,positives,tp,fp,alarms,false_runs,false_starts,isolated_false,events,hits,within5,single,single_hits,short,short_hits,long,long_hits,lost,gained,later,new_fp,capped,coverage,precision,recall_all,fpr,event_recall,p95_minutes,more_false_starts
+default,micro,before,401208,401208,336264,64944,14341,12956,4397,2471,2471,1514,144,94,94,120,70,4,4,20,20,0,0,0,0,0,1.0,0.525369,0.220821,0.038529,0.652778,0.0,0
+default,micro,after,401208,401208,336264,64944,14366,12956,4422,2471,2471,1514,144,119,119,120,95,4,4,20,20,0,25,0,0,37,1.0,0.525803,0.221206,0.038529,0.826389,0.0,0
+reduce,micro,before,401208,401208,336264,64944,8558,7126,2350,1247,1247,1021,144,66,66,120,42,4,4,20,20,0,0,0,0,0,1.0,0.545652,0.131775,0.021192,0.458333,0.0,0
+reduce,micro,after,401208,401208,336264,64944,8583,7126,2375,1247,1247,1021,144,91,91,120,67,4,4,20,20,0,25,0,0,37,1.0,0.546375,0.13216,0.021192,0.631944,0.0,0

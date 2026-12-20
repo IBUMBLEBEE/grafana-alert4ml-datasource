@@ -1,11 +1,6 @@
 use rsod_core::DetectionResult;
 
-/// Aggregate fixed-resolution detector output for panel display. This function
-/// is never used for AlertSignal and its output must never feed training.
-pub fn aggregate_detection_for_display(
-    input: &DetectionResult,
-    display_interval_ms: i64,
-) -> rsod_core::Result<DetectionResult> {
+fn validate(input: &DetectionResult, display_interval_ms: i64) -> rsod_core::Result<()> {
     if display_interval_ms <= 0 {
         return Err(rsod_core::RsodError::Validation(
             "display interval must be > 0",
@@ -24,6 +19,78 @@ pub fn aggregate_detection_for_display(
             "detection vectors are not aligned".into(),
         ));
     }
+    Ok(())
+}
+
+/// Keep one original row per nonempty display bucket. The greatest breach
+/// wins, then a valid decision nearest the midpoint, then a finite observation.
+/// Ties retain the earlier row. Never synthesize a decision across gaps.
+pub fn sample_time_stack(
+    mut input: DetectionResult,
+    step: i64,
+) -> rsod_core::Result<DetectionResult> {
+    validate(&input, step)?;
+    let rank = |i: usize| {
+        let x = input.observed_values[i];
+        let valid = input.validity.as_ref().is_none_or(|v| v[i]);
+        if valid && input.anomalies[i] > 0.0 {
+            let high = input.upper_bound.as_ref().map_or(0., |hi| x - hi[i]);
+            let low = input.lower_bound.as_ref().map_or(0., |lo| lo[i] - x);
+            return (3, high.max(low));
+        }
+        let priority = if valid { 2 } else { u8::from(x.is_finite()) };
+        let distance = input.timestamps[i].rem_euclid(step).abs_diff(step / 2);
+        (priority, -(distance as f64))
+    };
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < input.timestamps.len() {
+        let bucket = input.timestamps[start].div_euclid(step);
+        let mut best = start;
+        let mut end = start + 1;
+        while end < input.timestamps.len() && input.timestamps[end].div_euclid(step) == bucket {
+            if rank(end) > rank(best) {
+                best = end;
+            }
+            end += 1;
+        }
+        rows.push(best);
+        start = end;
+    }
+    fn select<T: Copy>(column: &mut Vec<T>, rows: &[usize]) {
+        for (dst, &src) in rows.iter().enumerate() {
+            column[dst] = column[src];
+        }
+        column.truncate(rows.len());
+    }
+    select(&mut input.timestamps, &rows);
+    select(&mut input.observed_values, &rows);
+    select(&mut input.values, &rows);
+    select(&mut input.anomalies, &rows);
+    if let Some(validity) = &mut input.validity {
+        select(validity, &rows);
+    }
+    for column in [
+        &mut input.lower_bound,
+        &mut input.upper_bound,
+        &mut input.scores,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        select(column, &rows);
+    }
+    Ok(input)
+}
+
+/// Aggregate fixed-resolution detector output for panel display. This function
+/// is never used for AlertSignal and its output must never feed training.
+pub fn aggregate_detection_for_display(
+    input: &DetectionResult,
+    display_interval_ms: i64,
+) -> rsod_core::Result<DetectionResult> {
+    validate(input, display_interval_ms)?;
+    let n = input.timestamps.len();
     if n == 0 {
         return Ok(input.clone());
     }
@@ -157,6 +224,58 @@ pub fn aggregate_detection_for_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_keeps_real_rows_on_partial_edges_and_the_largest_breach_on_either_side() {
+        let mut input = DetectionResult::from_bounds(
+            vec![371, 491, 510, 701, 802, 1099, 1300, 1400, 1510],
+            vec![1., 2., 14., -13., 19., 31., -8., 5., 6.],
+            vec![1., 2., 3., 4., 5., 6., 7., 8., 9.],
+            vec![-1.; 9],
+            vec![20., 20., 10., 10., 7., 10., 10., 10., 10.],
+            "",
+        )
+        .unwrap();
+        input.scores = Some((0..9).map(f64::from).collect());
+        let out = sample_time_stack(input, 500).unwrap();
+        assert_eq!(out.timestamps, [371, 701, 1099, 1510]);
+        assert_eq!(out.observed_values, [1., -13., 31., 6.]);
+        assert_eq!(out.values, [1., 4., 6., 9.]);
+        assert_eq!(out.upper_bound.unwrap(), [20., 10., 10., 10.]);
+        assert_eq!(out.anomalies, [0., 1., 1., 0.]);
+        assert_eq!(out.scores.unwrap(), [0., 3., 5., 8.]);
+    }
+
+    #[test]
+    fn stack_never_combines_missing_observations_with_unrelated_bounds() {
+        let input = DetectionResult::from_bounds(
+            vec![0, 100, 200, 300, 400, 500],
+            vec![1., f64::NAN, 3., 4., 5., 6.],
+            vec![1., 2., 3., 4., 5., 6.],
+            vec![0.; 6],
+            vec![10., 10., 10., f64::NAN, 10., f64::NAN],
+            "",
+        )
+        .unwrap();
+        let out = sample_time_stack(input, 200).unwrap();
+        assert_eq!(out.timestamps, [0, 200, 400]);
+        let out = sample_time_stack(
+            DetectionResult::from_bounds(
+                vec![10, 100],
+                vec![1., f64::NAN],
+                vec![1., 2.],
+                vec![0., 0.],
+                vec![f64::NAN, 10.],
+                "",
+            )
+            .unwrap(),
+            200,
+        )
+        .unwrap();
+        assert_eq!(out.timestamps, [10]);
+        assert_eq!(out.validity.unwrap(), [false]);
+        assert!(out.upper_bound.unwrap()[0].is_nan());
+    }
 
     #[test]
     fn five_minute_bucket_preserves_one_minute_anomaly() {

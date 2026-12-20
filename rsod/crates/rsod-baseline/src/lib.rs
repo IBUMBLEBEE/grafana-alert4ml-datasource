@@ -2,6 +2,7 @@ mod drift;
 pub mod dynamics;
 mod engine;
 mod shift;
+pub mod time_stack;
 
 use polars::datatypes::DataType;
 use polars::prelude::*;

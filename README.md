@@ -18,7 +18,7 @@ Grafana supports a wide range of data sources, including Prometheus, MySQL, and 
 
 ## Algorithm
 
-1. [Dynamics baseline](docs/google-sre-alerting-baseline.md)
+1. [Dynamics baseline (Alpha)](docs/dynamics/time-stack.md) uses the median of the previous seven days at the same UTC time for new Baseline selections. Saved queries keep their hourly buckets until you switch methods. Replay each metric at its intended detection interval before enabling alerts. Sustained shift protection defaults to off and can [increase false alarm counts](docs/dynamics/evidence/README.md).
 2. [perpetual](https://github.com/perpetual-ml/perpetual)
 3. [Netdata-style K-means ensemble](docs/kmeans_algorithm.md)
 

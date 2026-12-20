@@ -17,10 +17,10 @@ use std::sync::{
 use tokio::sync::Semaphore;
 
 use crate::client::{GrafanaClient, ProxyQueryBody};
-use crate::contract::{Alert4MLQueryJson, HistoryTimeRange, RenderMode};
+use crate::contract::{constant, Alert4MLQueryJson, HistoryTimeRange, RenderMode};
 use crate::detection_query_plan::DetectionQueryPlan;
 use crate::detection_query_plan::MAX_RAW_POINTS_PER_QUERY;
-use crate::display_aggregation::aggregate_detection_for_display;
+use crate::display_aggregation::{aggregate_detection_for_display, sample_time_stack};
 use crate::frame_ops::{extract_timeseries, extract_timeseries_preserve_missing};
 use crate::history_cache;
 use crate::query_memory::Reservation;
@@ -400,6 +400,16 @@ async fn process_history_current_dual_query(
             engine.anchor_interval_ms(&query_json.hyper_params)?,
         )?;
 
+    let time_stack = engine.name() == constant::BASELINE_DETECT_TYPE_DYNAMICS
+        && query_json
+            .hyper_params
+            .get("timeStack")
+            .is_some_and(Value::is_object);
+    let display_step = if query_json.render_mode() == RenderMode::AlertSignal {
+        query_plan.detect_interval_ms
+    } else {
+        query_plan.display_interval_ms
+    };
     let mut hist_rsp = history_cache::get_or_fetch_chunked(client, &history_body)
         .await
         .context("detection history query")?;
@@ -535,11 +545,25 @@ async fn process_history_current_dual_query(
             if let Some(diagnostics) = &result.diagnostics {
                 crate::metrics::readiness(engine.name(), &diagnostics.readiness);
             }
-            let status = crate::render::readiness_metadata(engine.name(), &result);
-            if query_json.render_mode() != RenderMode::AlertSignal
-                && query_plan.display_interval_ms > query_plan.detect_interval_ms
-            {
-                result = aggregate_detection_for_display(&result, query_plan.display_interval_ms)?;
+            let mut status = crate::render::readiness_metadata(engine.name(), &result);
+            if let Some(info) = status.as_mut().filter(|_| time_stack) {
+                let step = query_plan.detect_interval_ms;
+                info["detectIntervalMs"] = step.into();
+                info["displayIntervalMs"] = display_step.into();
+                // A sparse series can be entirely absent from one or more blocks.
+                info["expectedIntervals"] = query_plan.expected_eval_points.into();
+                info["observedIntervals"] = crate::render::observed_intervals(&result, step).into();
+                info["anomalyPoints"] = result.anomalies.iter().filter(|&&a| a > 0.).count().into();
+            }
+            if display_step > query_plan.detect_interval_ms {
+                result = if time_stack {
+                    sample_time_stack(result, display_step)?
+                } else {
+                    aggregate_detection_for_display(&result, display_step)?
+                };
+            }
+            if let Some(info) = status.as_mut().filter(|_| time_stack) {
+                info["displayPoints"] = result.timestamps.len().into();
             }
 
             if query_json.render_mode() == RenderMode::Visualization

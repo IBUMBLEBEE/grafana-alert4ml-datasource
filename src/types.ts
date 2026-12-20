@@ -52,15 +52,14 @@ export enum Alert4MLBaselineDetectType {
 
 export const SUPPORT_DETECT_OPTIONS: SupportDetectOption[] = [
   {
-    label: 'Baseline',
+    label: 'Baseline (Alpha)',
     value: Alert4MLSupportDetect.Baseline,
     description: 'Dynamic baseline detection based on historical time patterns',
     detectTypes: [
       {
         label: 'Dynamics',
         value: Alert4MLBaselineDetectType.Dynamics,
-        description:
-          'Advanced dynamics baseline with seasonal comparison, saturation forecasting, and drift monitoring',
+        description: 'Compare matching timestamps across previous periods or use legacy hourly buckets',
       },
     ],
   },
@@ -88,10 +87,11 @@ export const HISTORY_TIME_RANGE_OPTIONS: Array<SelectableValue<number>> = [
   { label: 'Last 1 hour', value: 60 * 60 * 1000 },
   { label: 'Last 6 hours', value: 6 * 60 * 60 * 1000 },
   { label: 'Last 1 day', value: 24 * 60 * 60 * 1000 },
-  { label: 'Last 1 week', value: 7 * 24 * 60 * 60 * 1000, description: 'Recommended for Weekly dynamics' },
+  { label: 'Last 1 week', value: 7 * 24 * 60 * 60 * 1000, description: 'Seven daily shifts' },
   { label: 'Last 2 weeks', value: 14 * 24 * 60 * 60 * 1000 },
+  { label: 'Last 4 weeks', value: 28 * 24 * 60 * 60 * 1000 },
   { label: 'Last 1 month', value: 30 * 24 * 60 * 60 * 1000 },
-  { label: 'Last 90 days', value: 90 * 24 * 60 * 60 * 1000, description: 'Matches dynamics Weekly lookback default' },
+  { label: 'Last 90 days', value: 90 * 24 * 60 * 60 * 1000 },
 ];
 
 /** Fixed detection steps in milliseconds. */
@@ -170,7 +170,36 @@ export const DEFAULT_BASELINE_HISTORY: HistoryDuration = {
   durationMs: 7 * 24 * 60 * 60 * 1000,
 };
 
+export interface TimeStackParams {
+  timeShiftUnit?: string;
+  timeShiftStart?: number;
+  /** Exclusive upper bound, as in Graphite timeStack. */
+  timeShiftEnd?: number;
+  aggregate?: 'median' | 'average' | 'avg';
+  xFilesFactor?: number;
+  /** Match historical timestamps by UTC Detect Interval, retaining each slot's last row. */
+  alignToInterval?: boolean;
+  /** Limit one tail after consecutive same-phase extremes on a stable median. */
+  limitRepeatedSpikes?: boolean;
+  /** Retain a pre-change daily median for a sustained change in this direction. */
+  protectLevelShift?: 'high' | 'low';
+  /** Omit for the sample spread without residual calibration. Otherwise target 0.90 to 0.99 coverage. */
+  residualCoverage?: number;
+  /** Experimental event bands. A stable high level can stop alerting after six hours. */
+  adaptHighLevel?: boolean;
+  /** Only widen the pointwise interval when adjusting for events. */
+  reduceOnly?: boolean;
+  /** Restore the pointwise bound after sustained same-side deviations in reduce-only mode. */
+  confirmBias?: boolean;
+  /** Inclusive bounds in metric units. Exclude violations from later training. */
+  historyGuard?: { min?: number; max?: number; reserveShifts?: number };
+  /** Confirm sustained reversals beyond the historical range in adaptive mode. */
+  earlyBreakout?: boolean;
+}
+
 export interface DynamicsParams {
+  /** Saved queries without timeStack use the original hourly buckets. */
+  timeStack?: TimeStackParams;
   trend?: string;
   periodDays?: number;
   stdDevMultiplier?: number;
@@ -235,7 +264,33 @@ export const DEFAULT_TIME_RANGE: HistoryDuration = {
   durationMs: 5 * 60 * 1000,
 };
 
-export const DEFAULT_DYNAMICS_PARAMS: DynamicsParams = {
+export const DEFAULT_TIME_STACK: Required<
+  Omit<
+    TimeStackParams,
+    | 'alignToInterval'
+    | 'limitRepeatedSpikes'
+    | 'protectLevelShift'
+    | 'residualCoverage'
+    | 'adaptHighLevel'
+    | 'earlyBreakout'
+    | 'reduceOnly'
+    | 'confirmBias'
+    | 'historyGuard'
+  >
+> = {
+  timeShiftUnit: '1d',
+  timeShiftStart: 1,
+  timeShiftEnd: 8,
+  aggregate: 'median',
+  xFilesFactor: 0,
+};
+
+export const DEFAULT_DYNAMICS_PARAMS = {
+  timeStack: DEFAULT_TIME_STACK,
+  stdDevMultiplier: 2,
+};
+
+export const LEGACY_DYNAMICS_PARAMS: DynamicsParams = {
   trend: 'weekly',
   stdDevMultiplier: 2.0,
   transitionMinutes: 15,

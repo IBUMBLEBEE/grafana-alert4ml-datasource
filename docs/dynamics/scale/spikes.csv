@@ -1,0 +1,7 @@
+enabled,hours,interval_ms,budget,signals,display_rows,markers,peak_signal,displayed_peak_upper
+False,24,60000,1500,24,24,0,0,24.813121596360823
+False,24,14400000,6,24,7,0,0,
+False,6,60000,3,6,4,0,0,
+True,24,60000,1500,24,24,1,1,21.895557155223706
+True,24,14400000,6,24,7,1,1,21.895557155223706
+True,6,60000,3,6,4,1,1,21.895557155223706

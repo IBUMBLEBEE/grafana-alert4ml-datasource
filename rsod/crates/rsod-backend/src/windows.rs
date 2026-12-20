@@ -271,12 +271,34 @@ mod tests {
         id: &str,
     ) -> DetectionResult {
         crate::pipeline::assert_engines_registered();
-        let engine = detector_by_name(name).unwrap();
+        let engine = detector_by_name(
+            if matches!(
+                name,
+                "timeStack" | "calibrated" | "events" | "breakout" | "guard" | "grid"
+            ) {
+                "dynamics"
+            } else {
+                name
+            },
+        )
+        .unwrap();
         let params = match name {
             "kmeans" => {
                 json!({"trainWindowSecs":10800,"retrainEverySecs":10800,"maxModels":3,"minModelsForAlert":3,"minTrainVectors":15,"seed":42,"v2":{"profile":"seasonal","smoothing":0.7,"windowPoints":3,"confirmPoints":2,"recoveryPoints":3,"noiseFilter":true}})
             }
             "forecast" => json!({"periods":"1h","numThreads":1,"iterationLimit":4,"seed":42}),
+            "timeStack" => json!({"timeStack":{"timeShiftUnit":"1h"}}),
+            "grid" => json!({"timeStack":{"timeShiftUnit":"6h","residualCoverage":0.98,
+                "alignToInterval":true, "adaptHighLevel":true, "reduceOnly":true}}),
+            "guard" => json!({"timeStack":{"timeShiftUnit":"6h","residualCoverage":0.98,
+                "adaptHighLevel":true, "reduceOnly":true, "historyGuard":{"min":0,"max":100,"reserveShifts":5}}}),
+            "breakout" => {
+                json!({"timeStack":{"timeShiftUnit":"6h","residualCoverage":0.98,"adaptHighLevel":true,"earlyBreakout":true}})
+            }
+            "events" => {
+                json!({"timeStack":{"timeShiftUnit":"6h","residualCoverage":0.98,"adaptHighLevel":true}})
+            }
+            "calibrated" => json!({"timeStack":{"timeShiftUnit":"6h","residualCoverage":0.98}}),
             _ => json!({"trend":"daily"}),
         };
         let plan = DetectionQueryPlan::new(
@@ -300,7 +322,14 @@ mod tests {
         let split = ((from - start) / STEP) as usize;
         let times: Vec<_> = (start..=to)
             .step_by(STEP as usize)
-            .map(|t| t as f64 / 1000.)
+            .map(|t| {
+                let jitter = if name == "grid" {
+                    (t / STEP).rem_euclid(17) * 1000
+                } else {
+                    0
+                };
+                (t + jitter) as f64 / 1000.
+            })
             .collect();
         let values: Vec<_> = times
             .iter()
@@ -334,7 +363,17 @@ mod tests {
     #[test]
     fn zoom_preserves_raw_flags_and_bounds_across_anchor_boundaries() {
         let end = 12 * DAY + 7 * STEP;
-        for name in ["kmeans", "dynamics", "forecast"] {
+        for name in [
+            "kmeans",
+            "dynamics",
+            "timeStack",
+            "calibrated",
+            "events",
+            "breakout",
+            "guard",
+            "grid",
+            "forecast",
+        ] {
             let week = run(name, end - 7 * DAY, end, None, "week");
             assert_eq!(week.timestamps.len(), 7 * 288);
             assert!(
@@ -347,6 +386,12 @@ mod tests {
                 assert_eq!(short.timestamps.len(), (duration / STEP) as usize);
                 assert_eq!(short.timestamps, week.timestamps[i..]);
                 assert_eq!(short.anomalies, week.anomalies[i..], "{name}");
+                if matches!(
+                    name,
+                    "timeStack" | "calibrated" | "events" | "breakout" | "guard" | "grid"
+                ) {
+                    assert_eq!(short.values, week.values[i..]);
+                }
                 if let Some(valid) = short.validity {
                     assert!(valid.iter().all(|v| *v));
                     assert_eq!(valid, week.validity.as_ref().unwrap()[i..]);

@@ -1,0 +1,13 @@
+direction,enabled,hours,interval_ms,budget,signals,alarms,display_rows
+high,False,48,60000,1500,48,6,48
+high,False,48,14400000,12,48,6,13
+high,False,12,60000,4,12,6,5
+high,True,48,60000,1500,48,47,48
+high,True,48,14400000,12,48,47,13
+high,True,12,60000,4,12,11,5
+low,False,48,60000,1500,48,6,48
+low,False,48,14400000,12,48,6,13
+low,False,12,60000,4,12,6,5
+low,True,48,60000,1500,48,47,48
+low,True,48,14400000,12,48,47,13
+low,True,12,60000,4,12,11,5

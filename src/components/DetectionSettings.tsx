@@ -12,7 +12,7 @@ import {
   KmeansParams,
   DEFAULT_KMEANS_PARAMS,
   DynamicsParams,
-  DEFAULT_DYNAMICS_PARAMS,
+  LEGACY_DYNAMICS_PARAMS,
   HistoryDuration,
   DETECT_INTERVAL_OPTIONS,
   HISTORY_TIME_RANGE_OPTIONS,
@@ -213,7 +213,8 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
         />
       </InlineField>
       {detectType === Alert4MLBaselineDetectType.Dynamics &&
-        (hyperParams as DynamicsParams)?.trend === 'weekly' &&
+        !(hyperParams as DynamicsParams)?.timeStack &&
+        ((hyperParams as DynamicsParams)?.trend ?? 'weekly') === 'weekly' &&
         historyDurationMs < 7 * 86400000 && (
           <div role="status">
             Weekly needs matching weekdays. Use at least 7 days of history to avoid missing decisions.
@@ -265,7 +266,9 @@ export function DetectionSettings({ query, update }: { query: Alert4MLQuery; upd
       >
         {detectType === Alert4MLBaselineDetectType.Dynamics && (
           <Dynamics
-            params={(hyperParams as DynamicsParams) || DEFAULT_DYNAMICS_PARAMS}
+            historyDurationMs={historyDurationMs}
+            detectIntervalMs={query.detectIntervalMs || 60_000}
+            params={(hyperParams as DynamicsParams) || LEGACY_DYNAMICS_PARAMS}
             onParamsChange={(params) => params && onHyperParamsChange(params)}
           />
         )}
