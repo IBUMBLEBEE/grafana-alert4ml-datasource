@@ -1,4 +1,45 @@
 # Changelog
+# 0.7.0-alpha.1 (2026-12-20)
+
+### Features and enhancements
+- Ci(release): support alpha versions and mark prereleases on GitHub
+- Feat(baseline): add Graphite timeStack as an alpha detection method
+
+Use seven prior daily samples by default and retain saved hourly queries. Keep detection independent of Grafana display resolution. Include replay tools, benchmark results and opt-in safeguards for prolonged incidents.
+- Chore(rsod): remove unused augurs and stlrs dependencies
+- Perf(rsod): optimize K-means training on Rust 1.100.0 stable
+
+Pin the same toolchain for local development, CI and musl builds. Switch query memory reservations to try_update and derive both cluster counts from a single accumulator. Cover unequal clusters and document the migration benchmarks.
+- Feat(kmeans): add per-metric detection and optimize model reuse
+
+Select causal features by metric, filter short-window noise, and validate detection quality against labeled replays.
+
+Reuse PostgreSQL statements, enable TCP_NODELAY on plugin sockets, and expose counters before the first query. Record V1 and V2 engine baselines and compare Grafana latency with SQLite and PostgreSQL.
+- Test(forecast): benchmark alert filters on paired HTTP injections
+
+Validate matching control windows, reject overlapping NASA samples and document the tradeoff between fewer alerts and missed spikes.
+- Feat(replay): isolate log boundaries and verify a single-pass Zanbil holdout
+
+Keep looping as the default. Support null edges for demos and finite histories for evaluation, with Grafana checks for gap recovery, zoom and confirmed signals.
+- Feat(forecast): add adaptive band controls and consecutive alert confirmation
+
+Use past errors to adjust dense-count intervals, support warmup after gaps and report unsupported periods using the actual training subset. Keep existing queries unchanged by default.
+- Test(forecast): add reproducible HTTP injections and quality benchmarks
+
+Compare Adaptive and Conformal on paired Zanbil and optional NASA replays. Track labeled error rates, alert runs, cold queries and Grafana refreshes.
+- Feat(forecast): add conformal intervals and multi-scale online learning
+
+Confirm level shifts on noise-free series before updating bias and keep signed bounds during short histories. Rebuild online state from immutable daily snapshots.
+- Feat(forecast): select causal lags and stabilize adaptive alerts
+
+Reuse compact numeric tree snapshots and holdout residuals across refreshes. Keep legacy lag settings and expose independent shift and freeze controls.
+- Perf(storage): evict trial snapshots incrementally under SQLite pressure
+- Feat(forecast): calibrate count intervals and detect sustained shifts and freezes
+
+Keep standard intervals as the default. Gate short-history predictions on recent stability, use dynamic bounds for sparse series, and expose diagnostics and pattern controls in Grafana.
+- Feat(detectors): expose readiness, preserve unavailable signals and evaluate sparse K-means counts
+- Feat(replay): add HTTP traffic fixtures and Grafana playback for detector testing
+**Full Changelog**: https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/compare/v0.6.1...v0.7.0-alpha.1
 # 0.6.1 (2026-12-15)
 
 ### Bug fixes
