@@ -1,4 +1,11 @@
 # Changelog
+# 0.7.0-alpha.2 (2026-12-20)
+
+### Features and enhancements
+- Test(baseline): verify timeStack against an explicit one-minute grid
+
+Grafana 13.4 can reduce a wide panel to 721 rows. Compare both widths and a zoomed view against all 1440 minutes of an independent query.
+**Full Changelog**: https://github.com/IBUMBLEBEE/grafana-alert4ml-datasource/compare/v0.7.0-alpha.1...v0.7.0-alpha.2
 # 0.7.0-alpha.1 (2026-12-20)
 
 ### Features and enhancements
